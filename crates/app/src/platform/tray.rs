@@ -125,8 +125,25 @@ pub fn build_system_tray(
                     }
                 }
             } else if id == "tray_exit" || id.contains("exit") {
-                crate::platform::log_daemon("Tray menu exit clicked -> direct graceful exit");
-                crate::app::direct_graceful_shutdown();
+                crate::platform::log_daemon("Tray menu exit clicked -> scheduling graceful exit");
+                if let Ok(guard) = TRAY_TX.lock() {
+                    if let Some(ref tx) = *guard {
+                        let _ = tx.send("exit".to_string());
+                    }
+                }
+                if let Ok(guard) = TRAY_CTX.lock() {
+                    if let Some(ref ctx) = *guard {
+                        ctx.request_repaint();
+                    }
+                }
+                // Fallback: if the main window is hidden and eframe doesn't pump update() promptly,
+                // run graceful shutdown after muda unwinds its RefCell borrow on the Menu.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if !crate::app::is_shutting_down() {
+                        crate::app::direct_graceful_shutdown();
+                    }
+                });
             }
         }));
 

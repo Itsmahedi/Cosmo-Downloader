@@ -48,6 +48,14 @@ extern "system" {
         nShowCmd: i32,
     ) -> isize;
     pub fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> i32;
+    pub fn ILCreateFromPathW(pszPath: *const u16) -> *mut std::ffi::c_void;
+    pub fn ILFree(pidl: *mut std::ffi::c_void);
+    pub fn SHOpenFolderAndSelectItems(
+        pidlFolder: *const std::ffi::c_void,
+        cidl: u32,
+        apidl: *const *const std::ffi::c_void,
+        dwFlags: u32,
+    ) -> i32;
     pub fn CoCreateInstance(
         rclsid: *const WinGuid,
         pUnkOuter: *mut std::ffi::c_void,
@@ -217,6 +225,33 @@ extern "system" {
     pub fn GetAncestor(hWnd: *mut std::ffi::c_void, gaFlags: u32) -> *mut std::ffi::c_void;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
     pub fn GetClassNameW(hWnd: *mut std::ffi::c_void, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+    pub fn GetModuleHandleA(lpModuleName: *const u8) -> *mut std::ffi::c_void;
+    pub fn GetProcAddress(hModule: *mut std::ffi::c_void, lpProcName: *const u8) -> *mut std::ffi::c_void;
+}
+
+pub fn dpi_scale_for_hwnd(hwnd: *mut std::ffi::c_void) -> f32 {
+    static GET_DPI_FOR_WINDOW: OnceLock<Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> u32>> = OnceLock::new();
+    let func_opt = GET_DPI_FOR_WINDOW.get_or_init(|| unsafe {
+        let hmod = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let addr = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr());
+        if addr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute(addr))
+        }
+    });
+    if let Some(f) = func_opt {
+        if !hwnd.is_null() {
+            let dpi = unsafe { f(hwnd) };
+            if (96..=480).contains(&dpi) {
+                return dpi as f32 / 96.0;
+            }
+        }
+    }
+    1.0
 }
 
 #[repr(C)]
@@ -381,23 +416,6 @@ pub fn get_process_window() -> *mut std::ffi::c_void {
             return data.hwnd;
         }
 
-        let titles = [
-            "Download File Info\0",
-            "New download\0",
-            "Downloading - Cosmo Downloader\0",
-            "Download complete\0",
-            "Download Complete\0",
-            "Cosmo Downloader\0",
-            "CosmoDownloader\0",
-        ];
-        for t in titles {
-            let encoded: Vec<u16> = t.encode_utf16().collect();
-            let hwnd = FindWindowW(std::ptr::null(), encoded.as_ptr());
-            if !hwnd.is_null() {
-                return hwnd;
-            }
-        }
-
         std::ptr::null_mut()
     }
 }
@@ -459,16 +477,6 @@ pub fn get_main_dashboard_window() -> *mut std::ffi::c_void {
             return data.hwnd;
         }
 
-        let titles = ["Cosmo Downloader\0", "CosmoDownloader\0"];
-        for t in titles {
-            let encoded: Vec<u16> = t.encode_utf16().collect();
-            let hwnd = FindWindowW(std::ptr::null(), encoded.as_ptr());
-            if !hwnd.is_null() {
-                MAIN_WINDOW_HWND.store(hwnd as isize, Ordering::SeqCst);
-                return hwnd;
-            }
-        }
-
         let proc_wnd = get_process_window();
         if !proc_wnd.is_null() {
             MAIN_WINDOW_HWND.store(proc_wnd as isize, Ordering::SeqCst);
@@ -523,7 +531,55 @@ pub fn get_dialog_center_pos(main_window_visible: bool, width: f32, height: f32)
     }
 }
 
+pub fn get_child_dialog_window() -> *mut std::ffi::c_void {
+    unsafe {
+        let current_pid = GetCurrentProcessId();
+        let main_hwnd = MAIN_WINDOW_HWND.load(Ordering::SeqCst) as *mut std::ffi::c_void;
+        struct EnumData {
+            pid: u32,
+            main_hwnd: *mut std::ffi::c_void,
+            hwnd: *mut std::ffi::c_void,
+        }
+        let mut data = EnumData {
+            pid: current_pid,
+            main_hwnd,
+            hwnd: std::ptr::null_mut(),
+        };
+
+        unsafe extern "system" fn enum_proc(hwnd: *mut std::ffi::c_void, lparam: isize) -> i32 {
+            let data = &mut *(lparam as *mut EnumData);
+            if !data.main_hwnd.is_null() && hwnd == data.main_hwnd {
+                return 1;
+            }
+            let mut wnd_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut wnd_pid);
+            if wnd_pid == data.pid {
+                let style = GetWindowLongW(hwnd, -16) as u32;
+                if (style & 0x40000000) == 0 {
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256);
+                    if len > 0 {
+                        let title = String::from_utf16_lossy(&buf[..len as usize]);
+                        if title.contains("Download File Info") || title.contains("New download") {
+                            data.hwnd = hwnd;
+                            return 0;
+                        }
+                    }
+                }
+            }
+            1
+        }
+
+        EnumWindows(Some(enum_proc), &mut data as *mut _ as isize);
+        data.hwnd
+    }
+}
+
 pub fn get_dialog_window() -> *mut std::ffi::c_void {
+    let child = get_child_dialog_window();
+    if !child.is_null() {
+        return child;
+    }
     unsafe {
         let current_pid = GetCurrentProcessId();
         struct EnumData {
@@ -612,24 +668,42 @@ pub fn drag_window_under_cursor() {
     drag_window_by_title("Download File Info");
 }
 
-pub fn show_download_popup_window() {
-    let mut hwnd = get_dialog_window();
-    if hwnd.is_null() {
-        hwnd = get_main_dashboard_window();
-    }
+pub fn show_root_popup_window() {
+    let mut hwnd = get_main_dashboard_window();
     if hwnd.is_null() {
         hwnd = get_process_window();
     }
     if !hwnd.is_null() {
-        show_download_window_hwnd(hwnd);
+        show_download_window_hwnd_at(hwnd, None);
     }
 }
 
+pub fn focus_child_dialog_window(pos: Option<(f32, f32)>) {
+    let hwnd = get_child_dialog_window();
+    if !hwnd.is_null() {
+        show_download_window_hwnd_at(hwnd, pos);
+    }
+}
+
+pub fn show_download_popup_window() {
+    let child = get_child_dialog_window();
+    if !child.is_null() {
+        show_download_window_hwnd_at(child, None);
+        return;
+    }
+    show_root_popup_window();
+}
+
 pub fn show_download_window_hwnd(hwnd: *mut std::ffi::c_void) {
+    show_download_window_hwnd_at(hwnd, None);
+}
+
+pub fn show_download_window_hwnd_at(hwnd: *mut std::ffi::c_void, explicit_pos: Option<(f32, f32)>) {
     if hwnd.is_null() {
         return;
     }
-    MAIN_WINDOW_HWND.store(hwnd as isize, Ordering::SeqCst);
+    // IMPORTANT: Never overwrite MAIN_WINDOW_HWND here — doing so corrupts the main dashboard
+    // handle whenever a child dialog viewport is styled.
     unsafe {
         let title: Vec<u16> = "Download File Info\0".encode_utf16().collect();
         SetWindowTextW(hwnd, title.as_ptr());
@@ -648,15 +722,21 @@ pub fn show_download_window_hwnd(hwnd: *mut std::ffi::c_void) {
         );
         SetLayeredWindowAttributes(hwnd, 0, 255, 2);
 
-        // 2. Always position popup window centered on active monitor with 560x350 dimensions
-        let (cx, cy) = get_dialog_center_pos(false, 560.0, 350.0);
+        // 2. Position popup window with DPI-aware 560x350 logical dimensions
+        let scale = dpi_scale_for_hwnd(hwnd);
+        let phys_w = (560.0 * scale).round() as i32;
+        let phys_h = (350.0 * scale).round() as i32;
+        let (cx, cy) = match explicit_pos {
+            Some((px, py)) => (px, py),
+            None => get_dialog_center_pos(false, phys_w as f32, phys_h as f32),
+        };
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             cx as i32,
             cy as i32,
-            560,
-            350,
+            phys_w,
+            phys_h,
             0x0020 | 0x0040, // SWP_FRAMECHANGED | SWP_SHOWWINDOW
         );
 
@@ -703,14 +783,33 @@ pub fn show_download_window_hwnd(hwnd: *mut std::ffi::c_void) {
     }
 }
 
+pub fn minimize_root_popup_window() {
+    let hwnd = get_main_dashboard_window();
+    if !hwnd.is_null() {
+        unsafe {
+            ShowWindow(hwnd, SW_MINIMIZE);
+        }
+    }
+}
+
+pub fn minimize_child_dialog_window() {
+    let hwnd = get_child_dialog_window();
+    if !hwnd.is_null() {
+        unsafe {
+            ShowWindow(hwnd, SW_MINIMIZE);
+        }
+    }
+}
+
 pub fn minimize_dialog_window() {
-    let mut hwnd = get_dialog_window();
-    if hwnd.is_null() {
-        hwnd = get_main_dashboard_window();
+    let child = get_child_dialog_window();
+    if !child.is_null() {
+        unsafe {
+            ShowWindow(child, SW_MINIMIZE);
+        }
+        return;
     }
-    if hwnd.is_null() {
-        hwnd = get_process_window();
-    }
+    let hwnd = get_dialog_window();
     if !hwnd.is_null() {
         unsafe {
             ShowWindow(hwnd, SW_MINIMIZE);
@@ -726,14 +825,88 @@ pub fn grant_foreground_permission() {
     }
 }
 
-pub fn show_main_window() {
-    let mut hwnd = get_main_dashboard_window();
-    if hwnd.is_null() {
+/// Ensures winit's event loop can pump `App::update()` when minimized to tray without
+/// making any window visible on screen or altering popup/dashboard state.
+pub fn wake_hidden_event_loop() {
+    let hwnd = get_main_dashboard_window();
+    if !hwnd.is_null() {
         unsafe {
-            let title_wide: Vec<u16> = "Cosmo Downloader".encode_utf16().chain(std::iter::once(0)).collect();
-            hwnd = FindWindowW(std::ptr::null(), title_wide.as_ptr());
+            if IsWindowVisible(hwnd) == 0 {
+                make_window_invisible_toolwindow("Cosmo Downloader");
+            }
+            PostMessageW(hwnd, 0 /* WM_NULL */, 0, 0);
         }
     }
+}
+
+/// Self-healing guard: if the app is in tray mode (`!is_main_window_open && !is_popup_mode`),
+/// ensures the root window is never visible on screen at popup or dashboard dimensions.
+pub fn ensure_hidden_in_tray() {
+    let hwnd = get_main_dashboard_window();
+    if !hwnd.is_null() {
+        unsafe {
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(hwnd, &mut rc) != 0 {
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                if rc.left > -10000 || rc.top > -10000 || w > 10 || h > 10 {
+                    make_window_invisible_toolwindow("Cosmo Downloader");
+                }
+            }
+        }
+    }
+}
+
+/// Self-healing guard: if the Main Dashboard is open (`is_main_window_open && !is_popup_mode`),
+/// ensures the root window is never stuck at the 560x350 popup size or "Download File Info" title.
+pub fn ensure_main_dashboard_bounds() {
+    let hwnd = get_main_dashboard_window();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return;
+        }
+        let scale = dpi_scale_for_hwnd(hwnd);
+        let min_w = (750.0 * scale).round() as i32;
+        let min_h = (470.0 * scale).round() as i32;
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let rect_ok = GetWindowRect(hwnd, &mut rc) != 0;
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128);
+        let title_str = if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        let wrong_title = title_str.contains("Download File Info");
+        let shrunk_or_offscreen = rect_ok && (w < min_w || h < min_h || rc.left <= -10000 || rc.top <= -10000);
+
+        if wrong_title || shrunk_or_offscreen {
+            let title: Vec<u16> = "Cosmo Downloader\0".encode_utf16().collect();
+            SetWindowTextW(hwnd, title.as_ptr());
+            let ex_style = GetWindowLongW(hwnd, -20);
+            SetWindowLongPtrW(hwnd, -20, ((ex_style & !(0x00000080 | 0x00080000)) | 0x00040000) as isize);
+            SetLayeredWindowAttributes(hwnd, 0, 255, 2);
+            if shrunk_or_offscreen {
+                let def_w = (1000.0 * scale).round() as i32;
+                let def_h = (640.0 * scale).round() as i32;
+                let (cx, cy) = get_dialog_center_pos(false, def_w as f32, def_h as f32);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, cx as i32, cy as i32, def_w, def_h, 0x0020 | 0x0040);
+            } else {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0020 | 0x0040);
+            }
+            add_window_to_taskbar(hwnd);
+        }
+    }
+}
+
+pub fn show_main_window() {
+    let mut hwnd = get_main_dashboard_window();
     if hwnd.is_null() {
         hwnd = get_process_window();
     }
@@ -747,12 +920,19 @@ pub fn show_main_window() {
             SetWindowLongPtrW(hwnd, -20, ((ex_style & !(0x00000080 | 0x00080000)) | 0x00040000) as isize);
             SetLayeredWindowAttributes(hwnd, 0, 255, 2);
 
+            let scale = dpi_scale_for_hwnd(hwnd);
+            let min_w = (760.0 * scale).round() as i32;
+            let min_h = (480.0 * scale).round() as i32;
+            let def_w = (1000.0 * scale).round() as i32;
+            let def_h = (640.0 * scale).round() as i32;
+
             let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             GetWindowRect(hwnd, &mut rc);
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
-            if w < 760 || h < 480 || rc.left <= -10000 || rc.top <= -10000 {
-                SetWindowPos(hwnd, HWND_NOTOPMOST, 100, 100, 1000, 640, 0x0020 | 0x0040);
+            if w < min_w || h < min_h || rc.left <= -10000 || rc.top <= -10000 {
+                let (cx, cy) = get_dialog_center_pos(false, def_w as f32, def_h as f32);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, cx as i32, cy as i32, def_w, def_h, 0x0020 | 0x0040);
             } else {
                 SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0020 | 0x0040);
             }
@@ -796,10 +976,7 @@ pub fn make_popup_topmost() {
 }
 
 pub fn remove_popup_topmost() {
-    let mut hwnd = get_dialog_window();
-    if hwnd.is_null() {
-        hwnd = get_main_dashboard_window();
-    }
+    let mut hwnd = get_main_dashboard_window();
     if hwnd.is_null() {
         hwnd = get_process_window();
     }
@@ -835,41 +1012,33 @@ pub fn trim_working_set() {
     }
 }
 
-pub fn make_window_invisible_toolwindow(title: &str) {
-    let hwnd = get_main_dashboard_window();
-    let hwnd = if !hwnd.is_null() {
-        hwnd
-    } else {
-        unsafe {
-            let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-            FindWindowW(std::ptr::null(), title_wide.as_ptr())
-        }
-    };
+pub fn make_window_invisible_toolwindow(_title: &str) {
+    let mut hwnd = get_main_dashboard_window();
+    if hwnd.is_null() {
+        hwnd = get_process_window();
+    }
     if !hwnd.is_null() {
         unsafe {
+            let main_title: Vec<u16> = "Cosmo Downloader\0".encode_utf16().collect();
+            SetWindowTextW(hwnd, main_title.as_ptr());
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, 4 /* SW_SHOWNOACTIVATE */);
             }
             let ex_style = GetWindowLongW(hwnd, -20);
             SetWindowLongPtrW(hwnd, -20, ((ex_style & !0x00040000) | 0x00000080 | 0x00080000) as isize);
             SetLayeredWindowAttributes(hwnd, 0, 0, 2);
-            SetWindowPos(hwnd, std::ptr::null_mut(), -32000, -32000, 1, 1, 0x0004 | 0x0010 | 0x0020);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, -32000, -32000, 1, 1, 0x0010 | 0x0020);
             ShowWindow(hwnd, 4 /* SW_SHOWNOACTIVATE */);
             remove_window_from_taskbar(hwnd);
         }
     }
 }
 
-pub fn restore_window_normal(title: &str) {
-    let hwnd = get_main_dashboard_window();
-    let hwnd = if !hwnd.is_null() {
-        hwnd
-    } else {
-        unsafe {
-            let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-            FindWindowW(std::ptr::null(), title_wide.as_ptr())
-        }
-    };
+pub fn restore_window_normal(_title: &str) {
+    let mut hwnd = get_main_dashboard_window();
+    if hwnd.is_null() {
+        hwnd = get_process_window();
+    }
     if !hwnd.is_null() {
         MAIN_WINDOW_HWND.store(hwnd as isize, Ordering::SeqCst);
         unsafe {
@@ -996,12 +1165,35 @@ pub fn shell_open_with(path: &str) {
     });
 }
 
+static LAST_FOLDER_OPEN: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
 pub fn shell_open_folder_and_select(path: &str) {
-    let target = path.to_string();
+    let target = path.trim().to_string();
+    if target.is_empty() {
+        return;
+    }
+
+    // Debounce rapid extra clicks (e.g. 3rd click right after double-click)
+    let norm_key = target.replace('/', "\\").to_ascii_lowercase();
+    if let Ok(mut guard) = LAST_FOLDER_OPEN.lock() {
+        let now = std::time::Instant::now();
+        if let Some((ref prev_key, prev_time)) = *guard {
+            if *prev_key == norm_key && now.duration_since(prev_time) < std::time::Duration::from_millis(750) {
+                return;
+            }
+        }
+        *guard = Some((norm_key, now));
+    }
+
     std::thread::spawn(move || {
+        unsafe {
+            let _ = AllowSetForegroundWindow(u32::MAX);
+        }
+
         let p = Path::new(&target);
         if p.is_dir() {
-            let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+            let dir_win = target.replace('/', "\\");
+            let wide: Vec<u16> = dir_win.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
                 let res = ShellExecuteW(
                     std::ptr::null_mut(),
@@ -1015,12 +1207,70 @@ pub fn shell_open_folder_and_select(path: &str) {
                     return;
                 }
             }
-            let _ = std::process::Command::new("explorer").arg(&target).spawn();
+            let _ = std::process::Command::new("explorer").arg(&dir_win).spawn();
             return;
         }
 
+        // Resolve actual existing file (exact path, .cosmo.part, .part, or merged stem file)
+        let mut resolved_file: Option<std::path::PathBuf> = None;
         if p.is_file() {
-            let win_path = target.replace('/', "\\");
+            resolved_file = Some(p.to_path_buf());
+        } else {
+            let cosmo_part = std::path::PathBuf::from(format!("{}.cosmo.part", target));
+            let plain_part = std::path::PathBuf::from(format!("{}.part", target));
+            if cosmo_part.is_file() {
+                resolved_file = Some(cosmo_part);
+            } else if plain_part.is_file() {
+                resolved_file = Some(plain_part);
+            } else if let (Some(parent), Some(stem)) = (p.parent(), p.file_stem().and_then(|s| s.to_str())) {
+                if !stem.is_empty() {
+                    if let Ok(entries) = std::fs::read_dir(parent) {
+                        for entry in entries.flatten() {
+                            let ep = entry.path();
+                            if ep.is_file() {
+                                if let Some(name) = ep.file_name().and_then(|n| n.to_str()) {
+                                    if name == stem || name.starts_with(&format!("{}.", stem)) {
+                                        resolved_file = Some(ep);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(file_path) = resolved_file {
+            let win_path = std::fs::canonicalize(&file_path)
+                .map(|canon| {
+                    let s = canon.to_string_lossy().to_string();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                })
+                .unwrap_or_else(|_| file_path.to_string_lossy().replace('/', "\\"));
+
+            // Use native Win32 SHOpenFolderAndSelectItems so Windows reuses & focuses
+            // an already-open Explorer window for that folder instead of spawning duplicates.
+            let wide: Vec<u16> = win_path.encode_utf16().chain(std::iter::once(0)).collect();
+            let opened_via_shell = unsafe {
+                let co_hr = CoInitializeEx(std::ptr::null_mut(), 2);
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                let ok = if !pidl.is_null() {
+                    let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                    ILFree(pidl);
+                    hr >= 0
+                } else {
+                    false
+                };
+                if co_hr >= 0 {
+                    CoUninitialize();
+                }
+                ok
+            };
+            if opened_via_shell {
+                return;
+            }
+
             let mut cmd = std::process::Command::new("explorer");
             cmd.raw_arg(format!(r#"/select,"{}""#, win_path));
             if cmd.spawn().is_ok() {
@@ -1028,10 +1278,10 @@ pub fn shell_open_folder_and_select(path: &str) {
             }
         }
 
-        if let Some(parent) = p.parent() {
-            if parent.exists() && parent.is_dir() {
-                let parent_str = parent.to_string_lossy().to_string();
-                let wide: Vec<u16> = parent_str.encode_utf16().chain(std::iter::once(0)).collect();
+        for ancestor in p.ancestors().skip(1) {
+            if ancestor.exists() && ancestor.is_dir() {
+                let dir_str = ancestor.to_string_lossy().replace('/', "\\");
+                let wide: Vec<u16> = dir_str.encode_utf16().chain(std::iter::once(0)).collect();
                 unsafe {
                     let res = ShellExecuteW(
                         std::ptr::null_mut(),
@@ -1045,7 +1295,8 @@ pub fn shell_open_folder_and_select(path: &str) {
                         return;
                     }
                 }
-                let _ = std::process::Command::new("explorer").arg(&parent_str).spawn();
+                let _ = std::process::Command::new("explorer").arg(&dir_str).spawn();
+                return;
             }
         }
     });

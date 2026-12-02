@@ -3,9 +3,16 @@
 use std::path::Path;
 
 pub fn show_download_popup_window() {}
+pub fn show_root_popup_window() {}
+pub fn focus_child_dialog_window(_pos: Option<(f32, f32)>) {}
 pub fn show_download_window_hwnd(_hwnd: *mut std::ffi::c_void) {}
 pub fn minimize_dialog_window() {}
+pub fn minimize_root_popup_window() {}
+pub fn minimize_child_dialog_window() {}
 pub fn grant_foreground_permission() {}
+pub fn wake_hidden_event_loop() {}
+pub fn ensure_hidden_in_tray() {}
+pub fn ensure_main_dashboard_bounds() {}
 pub fn drag_window_under_cursor() {}
 pub fn drag_window_by_title(_title: &str) {}
 pub fn show_main_window() {}
@@ -44,8 +51,16 @@ pub fn shell_open_with(path: &str) {
 }
 
 pub fn shell_open_folder_and_select(path: &str) {
-    if let Some(parent) = Path::new(path).parent() {
-        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+    let p = Path::new(path);
+    if p.is_dir() && p.exists() {
+        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+        return;
+    }
+    for ancestor in p.ancestors().skip(1) {
+        if ancestor.exists() && ancestor.is_dir() {
+            let _ = std::process::Command::new("xdg-open").arg(ancestor).spawn();
+            return;
+        }
     }
 }
 

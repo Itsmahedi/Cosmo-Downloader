@@ -6,7 +6,6 @@ use crate::platform;
 use rustget_core::{
     categorize,
     category::Category,
-    speed::SpeedTracker,
 };
 
 pub struct AddDialogState<'a> {
@@ -46,11 +45,6 @@ pub fn format_path_smart_measured(ui: &egui::Ui, dir: &str, filename: &str, max_
         return filename.to_string();
     }
 
-    let font_id = egui::TextStyle::Body.resolve(ui.style());
-    let measure = |s: &str| -> f32 {
-        ui.fonts(|f| f.layout_no_wrap(s.to_string(), font_id.clone(), Color32::WHITE).size().x)
-    };
-
     let clean_dir = dir.trim_end_matches(['\\', '/']);
     let full = if clean_dir.is_empty() {
         filename.to_string()
@@ -58,91 +52,7 @@ pub fn format_path_smart_measured(ui: &egui::Ui, dir: &str, filename: &str, max_
         format!("{}\\{}", clean_dir, filename)
     };
 
-    // If full path fits, return it immediately without any shortening
-    if measure(&full) <= max_px {
-        return full;
-    }
-
-    let dir_prefix = if clean_dir.is_empty() {
-        String::new()
-    } else {
-        format!("{}\\", clean_dir)
-    };
-
-    let (stem, ext) = if let Some(dot_idx) = filename.rfind('.') {
-        if dot_idx > 0 && dot_idx + 6 >= filename.len() {
-            (&filename[..dot_idx], &filename[dot_idx..])
-        } else {
-            (filename, "")
-        }
-    } else {
-        (filename, "")
-    };
-
-    let stem_chars: Vec<char> = stem.chars().collect();
-    let tail_len = if stem.ends_with("Video)") {
-        6
-    } else {
-        10.min(stem_chars.len())
-    };
-    let tail: String = stem_chars[stem_chars.len().saturating_sub(tail_len)..].iter().collect();
-    let tail_with_ext = format!("{}{}", tail, ext);
-
-    // Priority 1: keep drive + folder ("C:\Users\steam\Videos\") fully visible
-    let min_case1 = format!("{}…{}", dir_prefix, tail_with_ext);
-    if measure(&min_case1) <= max_px {
-        let mut best = min_case1;
-        for head_len in 1..=stem_chars.len().saturating_sub(tail_len) {
-            let head: String = stem_chars.iter().take(head_len).collect();
-            let candidate = format!("{}{}…{}", dir_prefix, head, tail_with_ext);
-            if measure(&candidate) <= max_px {
-                best = candidate;
-            } else {
-                break;
-            }
-        }
-        return best;
-    }
-
-    // Priority 2: If folder does not fit, fall back to "C:\...\Videos\...Video).mp4"
-    let drive = if let Some(idx) = clean_dir.find(':') {
-        &clean_dir[..=idx]
-    } else {
-        "C:"
-    };
-    let last_folder = std::path::Path::new(clean_dir)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("Videos");
-    let short_dir = format!("{}\\...\\{}\\", drive, last_folder);
-    let min_case2 = format!("{}…{}", short_dir, tail_with_ext);
-    if measure(&min_case2) <= max_px {
-        let mut best = min_case2;
-        for head_len in 1..=stem_chars.len().saturating_sub(tail_len) {
-            let head: String = stem_chars.iter().take(head_len).collect();
-            let candidate = format!("{}{}…{}", short_dir, head, tail_with_ext);
-            if measure(&candidate) <= max_px {
-                best = candidate;
-            } else {
-                break;
-            }
-        }
-        return best;
-    }
-
-    // Priority 3: Fall back to "C:\...\...Video).mp4"
-    let min_dir = format!("{}\\...\\", drive);
-    let mut best = format!("{}…{}", min_dir, tail_with_ext);
-    for head_len in 1..=stem_chars.len().saturating_sub(tail_len) {
-        let head: String = stem_chars.iter().take(head_len).collect();
-        let candidate = format!("{}{}…{}", min_dir, head, tail_with_ext);
-        if measure(&candidate) <= max_px {
-            best = candidate;
-        } else {
-            break;
-        }
-    }
-    best
+    crate::dialogs::download_window::format_path_tail_for_width(ui, &full, max_px)
 }
 
 
@@ -180,11 +90,6 @@ pub fn render_add_download_body(
             let name = rustget_core::probe::extract_filename(&reqwest::header::HeaderMap::new(), &parsed);
             *state.filename = rustget_core::probe::sanitize_filename(&name);
             if rustget_core::youtube::is_streaming_site(state.url) {
-                if state.filename.is_empty() || state.filename.eq_ignore_ascii_case("watch") {
-                    *state.filename = "YouTube_Video.mp4".to_string();
-                } else if !state.filename.contains('.') {
-                    state.filename.push_str(".mp4");
-                }
                 *state.category = Category::Video.name().to_string();
                 *state.save_dir = Category::Video.default_dir().to_string_lossy().to_string();
             } else {
@@ -198,22 +103,19 @@ pub fn render_add_download_body(
     // gap 12
     ui.add_space(12.0);
 
-    // 2. File summary row: 48 + 1px bottom line = 49
+    // 2. File summary row: 48px high (36px tile + 12px bottom pad) + 1px bottom line + 16px gap below it
     let card_w = ui.available_width();
     let card_rect = ui.allocate_space(Vec2::new(card_w, 48.0)).1;
 
-    ui.painter().line_segment(
-        [card_rect.left_bottom(), card_rect.right_bottom()],
-        Stroke::new(1.0_f32, pal.line),
+    let icon_box = Rect::from_min_size(
+        Pos2::new(card_rect.left(), card_rect.top()),
+        Vec2::splat(36.0),
     );
-
-    let mid_y = card_rect.center().y;
-    let icon_box = Rect::from_center_size(Pos2::new(card_rect.left() + 18.0, mid_y), Vec2::splat(34.0));
     ui.painter().rect_filled(icon_box, shapes::R_SM, pal.accent_soft);
     let icon_rect = Rect::from_center_size(icon_box.center(), Vec2::splat(18.0));
     icons::draw_category_symbol(ui.painter(), icon_rect, state.category, pal.accent);
 
-    let display_name = if state.is_reading_info {
+    let display_name = if state.is_reading_info && rustget_core::youtube::is_streaming_site(state.url) {
         "Reading video info..."
     } else if state.info_error.is_some() {
         "Couldn't read this video"
@@ -223,90 +125,82 @@ pub fn render_add_download_body(
         state.filename.as_str()
     };
 
-    let meta_text = if state.is_reading_info {
-        format!("{} · Reading streaming info...", state.category)
+    let disp_cat = if state.category.eq_ignore_ascii_case("General") {
+        "Other"
+    } else {
+        state.category.as_str()
+    };
+
+    let meta_text = if state.is_reading_info && rustget_core::youtube::is_streaming_site(state.url) {
+        format!("{} · Reading streaming info...", disp_cat)
     } else if let Some(ref err) = state.info_error {
-        format!("{} · {}", state.category, err)
+        format!("{} · {}", disp_cat, err)
     } else if rustget_core::youtube::is_streaming_site(state.url) {
-        let size_str = if let Some(fs) = state.formatted_size {
+        let size_str = if let Some(sz) = state.file_size {
+            Some(crate::dialogs::download_window::format_size_1dec(sz))
+        } else if let Some(fs) = state.formatted_size {
             Some(fs.to_string())
-        } else if let Some(sz) = state.file_size {
-            Some(SpeedTracker::format_bytes(sz))
         } else {
             None
         };
         match (state.quality, size_str) {
-            (Some(q), Some(s)) => format!("{} · {} · {}", state.category, q, s),
-            (Some(q), None) => format!("{} · {}", state.category, q),
-            (None, Some(s)) => format!("{} · YouTube · {}", state.category, s),
-            (None, None) => format!("{} · YouTube", state.category),
+            (Some(q), Some(s)) => format!("{} · {} · {}", disp_cat, q, s),
+            (Some(q), None) => format!("{} · {}", disp_cat, q),
+            (None, Some(s)) => format!("{} · {} · YouTube", disp_cat, s),
+            (None, None) => format!("{} · YouTube", disp_cat),
         }
     } else if rustget_core::torrent::is_torrent_url(state.url) {
-        let size_str = if let Some(fs) = state.formatted_size {
+        let size_str = if let Some(sz) = state.file_size {
+            Some(crate::dialogs::download_window::format_size_1dec(sz))
+        } else if let Some(fs) = state.formatted_size {
             Some(fs.to_string())
-        } else if let Some(sz) = state.file_size {
-            Some(SpeedTracker::format_bytes(sz))
         } else {
             None
         };
         match size_str {
-            Some(s) => format!("{} · BitTorrent · {}", state.category, s),
-            None => format!("{} · BitTorrent", state.category),
+            Some(s) => format!("{} · {} · BitTorrent", disp_cat, s),
+            None => format!("{} · BitTorrent", disp_cat),
         }
     } else if let Ok(parsed) = url::Url::parse(state.url.trim()) {
         let host = parsed.host_str().unwrap_or("link").trim_start_matches("www.");
-        if let Some(fs) = state.formatted_size {
-            format!("{} · {} · {}", state.category, host, fs)
-        } else if let Some(sz) = state.file_size {
-            format!("{} · {} · {}", state.category, host, SpeedTracker::format_bytes(sz))
+        if let Some(sz) = state.file_size {
+            format!("{} · {} · {}", disp_cat, crate::dialogs::download_window::format_size_1dec(sz), host)
+        } else if let Some(fs) = state.formatted_size {
+            format!("{} · {} · {}", disp_cat, fs, host)
         } else if state.is_probing {
-            format!("{} · {} · Checking size...", state.category, host)
+            format!("{} · Checking size... · {}", disp_cat, host)
         } else {
-            format!("{} · {}", state.category, host)
+            format!("{} · {}", disp_cat, host)
         }
     } else if let Some(sz) = state.file_size {
-        format!("{} · {}", state.category, SpeedTracker::format_bytes(sz))
+        format!("{} · {}", disp_cat, crate::dialogs::download_window::format_size_1dec(sz))
     } else if state.is_probing {
-        format!("{} · Checking size...", state.category)
+        format!("{} · Checking size...", disp_cat)
     } else {
-        format!("{} · File", state.category)
+        format!("{} · File", disp_cat)
     };
 
-    let text_rect = Rect::from_min_max(
-        Pos2::new(card_rect.left() + 44.0, card_rect.top() + 4.0),
-        Pos2::new(card_rect.right() - 8.0, card_rect.bottom() - 4.0),
+    let title_color = if state.info_error.is_some() {
+        pal.danger
+    } else if state.is_reading_info && rustget_core::youtube::is_streaming_site(state.url) {
+        pal.accent
+    } else {
+        pal.text
+    };
+
+    crate::dialogs::download_window::paint_tile_two_line_text(
+        ui,
+        pal,
+        icon_box,
+        card_rect.right(),
+        display_name,
+        13.5,
+        title_color,
+        Some(&meta_text),
     );
 
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-        ui.set_clip_rect(text_rect);
-        ui.set_max_width(text_rect.width());
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let title_color = if state.info_error.is_some() {
-            pal.danger
-        } else if state.is_reading_info {
-            pal.accent
-        } else {
-            pal.text
-        };
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(display_name)
-                    .size(13.5)
-                    .strong()
-                    .color(title_color),
-            )
-            .truncate(),
-        );
-
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(meta_text)
-                    .size(12.0)
-                    .color(pal.muted),
-            )
-            .truncate(),
-        );
-    });
+    let (div_rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(div_rect, 0.0, pal.line);
 
     if state.info_error.is_some() {
         ui.add_space(8.0);
@@ -505,11 +399,35 @@ pub fn render_add_download_body(
         },
     );
 
-    // gap 12
-    ui.add_space(12.0);
+    let is_onedrive = rustget_core::is_onedrive_path(state.save_dir);
+    if is_onedrive {
+        ui.add_space(3.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, 14.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(cat_w + gap_col);
+                ui.label(
+                    egui::RichText::new("This folder syncs to OneDrive.")
+                        .size(11.0)
+                        .color(pal.muted),
+                );
+            },
+        );
+        ui.add_space(6.0);
+    } else {
+        // gap 12
+        ui.add_space(12.0);
+    }
 
     // 4. Checkbox row: 20
-    let remember_label = format!("Use this folder for {} next time", state.category.to_lowercase());
+    let remember_cat_name = if state.category.eq_ignore_ascii_case("General") {
+        "other"
+    } else {
+        state.category.as_str()
+    };
+    let remember_label = format!("Use this folder for {} next time", remember_cat_name.to_lowercase());
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), 20.0),
         egui::Layout::left_to_right(egui::Align::Center),

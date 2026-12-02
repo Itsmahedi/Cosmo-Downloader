@@ -49,11 +49,20 @@ pub struct OptionsDialogState {
     pub minstart: bool,
     pub tray: bool,
     pub mintray: bool,
+    pub max_concurrent: usize,
     pub threads: usize,
     pub speed: u64,
     pub unit: SpeedUnit,
     pub folder: String,
+    pub folder_per_category: bool,
     pub clip: bool,
+    pub sched_enabled: bool,
+    pub sched_start_hour: u8,
+    pub sched_start_minute: u8,
+    pub sched_stop_enabled: bool,
+    pub sched_stop_hour: u8,
+    pub sched_stop_minute: u8,
+    pub sched_on_complete: String,
     pub notif: bool,
     pub cwin: bool,
     pub openmain: bool,
@@ -68,11 +77,20 @@ impl Default for OptionsDialogState {
             minstart: false,
             tray: true,
             mintray: true,
+            max_concurrent: 3,
             threads: 8,
             speed: 0,
             unit: SpeedUnit::Mbps,
             folder: String::new(),
+            folder_per_category: false,
             clip: false,
+            sched_enabled: false,
+            sched_start_hour: 0,
+            sched_start_minute: 0,
+            sched_stop_enabled: false,
+            sched_stop_hour: 6,
+            sched_stop_minute: 0,
+            sched_on_complete: "none".to_string(),
             notif: true,
             cwin: true,
             openmain: false,
@@ -140,6 +158,8 @@ pub enum OptionsDialogOutcome {
     None,
     Save,
     Cancel,
+    StartQueue,
+    StopQueue,
 }
 
 // ----------------------------------------------------------------------------
@@ -178,6 +198,7 @@ pub fn render_settings_dialog(
         minstart: *state.start_minimized,
         tray: true,
         mintray: *state.minimize_to_tray,
+        max_concurrent: *state.max_concurrent,
         threads: *state.default_connections,
         speed: if *state.global_speed_kb % 1024 == 0 && *state.global_speed_kb > 0 {
             *state.global_speed_kb / 1024
@@ -195,6 +216,7 @@ pub fn render_settings_dialog(
         cwin: !*state.dont_show_complete_dialog,
         openmain: *state.open_main_on_download_start,
         proxy: state.proxy_url.clone(),
+        ..Default::default()
     };
 
     let opt_outcome = render_options_window_content(ui, pal, None, &mut opt_state);
@@ -202,6 +224,7 @@ pub fn render_settings_dialog(
         *state.autostart = opt_state.startup;
         *state.start_minimized = opt_state.minstart;
         *state.minimize_to_tray = opt_state.mintray;
+        *state.max_concurrent = opt_state.max_concurrent;
         *state.default_connections = opt_state.threads;
         *state.global_speed_kb = match opt_state.unit {
             SpeedUnit::Mbps => opt_state.speed * 1024,
@@ -637,12 +660,39 @@ pub fn render_options_window_content(
                                     }
 
                         OptionsTab::Downloads => {
+                            // Row 0: Max simultaneous downloads
+                            render_setting_row(
+                                ui,
+                                pal,
+                                "Max simultaneous downloads",
+                                "How many files download at once. Extra files wait in the queue.",
+                                false,
+                                None,
+                                true,
+                                175.0,
+                                |ui, pal| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}", state.max_concurrent))
+                                                .strong()
+                                                .size(13.0)
+                                                .color(pal.text),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Slider::new(&mut state.max_concurrent, 1..=10)
+                                                .show_value(false),
+                                        );
+                                    });
+                                },
+                            );
+
                             // Row 1: Connections per download
                             render_setting_row(
                                 ui,
                                 pal,
                                 "Connections per download",
-                                "More is not always faster. 8 works well for most.",
+                                "Parts per single file. More is not always faster (8 works well).",
                                 false,
                                 None,
                                 true,
@@ -694,11 +744,14 @@ pub fn render_options_window_content(
                             );
 
                             // Row 3: Default save folder
+                            let default_dl_hint = rustget_core::windows_downloads_dir()
+                                .to_string_lossy()
+                                .to_string();
                             render_setting_row(
                                 ui,
                                 pal,
                                 "Default save folder",
-                                "Empty uses a folder per category.",
+                                "Empty uses your Windows Downloads folder.",
                                 false,
                                 None,
                                 true,
@@ -706,8 +759,11 @@ pub fn render_options_window_content(
                                 |ui, _pal| {
                                     ui.horizontal(|ui| {
                                         if ui.button("Browse").clicked() {
+                                            let fallback_dl = rustget_core::windows_downloads_dir();
                                             let start_dir = if !state.folder.trim().is_empty() && Path::new(state.folder.trim()).exists() {
                                                 Some(Path::new(state.folder.trim()))
+                                            } else if fallback_dl.exists() {
+                                                Some(fallback_dl.as_path())
                                             } else {
                                                 None
                                             };
@@ -718,14 +774,29 @@ pub fn render_options_window_content(
                                         ui.add_space(4.0);
                                         ui.add(
                                             egui::TextEdit::singleline(&mut state.folder)
-                                                .hint_text("Category default")
+                                                .hint_text(&default_dl_hint)
                                                 .desired_width(150.0),
                                         );
                                     });
                                 },
                             );
 
-                            // Row 4: Catch links from clipboard
+                            // Row 4: Folder per category
+                            render_setting_row(
+                                ui,
+                                pal,
+                                "Folder per category",
+                                "Save into a category subfolder inside Downloads.",
+                                false,
+                                None,
+                                true,
+                                36.0,
+                                |ui, pal| {
+                                    toggle_switch(ui, &mut state.folder_per_category, true, pal);
+                                },
+                            );
+
+                            // Row 5: Catch links from clipboard
                             render_setting_row(
                                 ui,
                                 pal,

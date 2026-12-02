@@ -12,6 +12,8 @@ pub struct MenuBarAction {
     pub delete_selected: bool,
     pub resume_all: bool,
     pub pause_all: bool,
+    pub start_queue: bool,
+    pub stop_queue: bool,
     pub select_all: bool,
     pub clear_selection: bool,
     pub set_category: Option<CategoryFilter>,
@@ -121,6 +123,15 @@ pub fn render_menu_bar(
         }
         if ui.button("Pause all").clicked() {
             action.pause_all = true;
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Start queue").clicked() {
+            action.start_queue = true;
+            ui.close_menu();
+        }
+        if ui.button("Stop queue").clicked() {
+            action.stop_queue = true;
             ui.close_menu();
         }
         ui.separator();

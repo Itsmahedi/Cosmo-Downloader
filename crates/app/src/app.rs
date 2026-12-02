@@ -95,12 +95,15 @@ pub fn compute_status_counts(downloads: &[DownloadRecord]) -> nav_rail::StatusCo
     let mut counts = nav_rail::StatusCounts {
         all: downloads.len(),
         downloading: 0,
+        queued: 0,
         completed: 0,
         paused: 0,
     };
     for d in downloads {
-        if d.status == "downloading" || d.status == "queued" {
+        if d.status == "downloading" {
             counts.downloading += 1;
+        } else if d.status == "queued" {
+            counts.queued += 1;
         } else if d.status == "completed" {
             counts.completed += 1;
         } else if d.status == "paused" || d.status == "failed" {
@@ -136,6 +139,52 @@ pub fn compute_category_counts(downloads: &[DownloadRecord]) -> CategoryCounts {
         }
     }
     counts
+}
+
+pub fn drain_ipc_requests_dir(ipc_dir: &std::path::Path) -> (Vec<ExtensionDownloadRequest>, bool) {
+    let mut dl_reqs = Vec::new();
+    let mut show_requested = false;
+    let Ok(entries) = std::fs::read_dir(ipc_dir) else {
+        return (dl_reqs, show_requested);
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+
+    let now = std::time::SystemTime::now();
+    for path in paths {
+        let is_stale = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .map(|age| age > Duration::from_secs(30))
+            .unwrap_or(false);
+        if is_stale {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if fname.starts_with("show_") {
+            show_requested = true;
+            let _ = std::fs::remove_file(&path);
+        } else if fname.starts_with("req_") {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let clean = content.trim_start_matches('\u{feff}');
+                if let Ok(req) = serde_json::from_str::<ExtensionDownloadRequest>(clean) {
+                    dl_reqs.push(req);
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    (dl_reqs, show_requested)
 }
 
 pub const MAIN_VIEWPORT_ID: &str = "main_viewport";
@@ -191,6 +240,7 @@ pub enum MainWindowReason {
 pub struct DownloadDialogRequest {
     pub url: String,
     pub filename: Option<String>,
+    pub title: Option<String>,
     pub cookies: Option<String>,
     pub referer: Option<String>,
     pub user_agent: Option<String>,
@@ -207,6 +257,7 @@ impl DownloadDialogRequest {
         Self {
             url: String::new(),
             filename: None,
+            title: None,
             cookies: None,
             referer: None,
             user_agent: None,
@@ -289,9 +340,11 @@ pub struct CosmoDownloaderApp {
 
     // Settings fields
     pub setting_max_concurrent: usize,
+    pub setting_scheduler: rustget_core::SchedulerConfig,
     pub setting_global_speed_kb: u64,
     pub setting_default_connections: usize,
     pub setting_default_save_dir: String,
+    pub setting_folder_per_category: bool,
     pub setting_proxy_url: String,
     pub setting_clipboard_monitor: bool,
     pub setting_notifications_enabled: bool,
@@ -303,6 +356,9 @@ pub struct CosmoDownloaderApp {
     pub setting_dont_show_complete_dialog: bool,
     pub is_main_window_open: Arc<AtomicBool>,
     pub options_dialog_state: Option<OptionsDialogState>,
+    pub file_schedules: HashMap<String, rustget_core::FileSchedule>,
+    pub schedule_dialog_state: Option<ScheduleDialogState>,
+    pub setting_schedule_use_12h: bool,
 
     // System tray
     pub has_tray_icon: bool,
@@ -319,6 +375,7 @@ pub struct CosmoDownloaderApp {
     pub shutting_down: bool,
     pub initial_minimized_handled: bool,
     pub screenshot_path: Option<String>,
+    pub wait_probe_for_screenshot: bool,
     pub frame_counter: usize,
     pub custom_scale: Option<f32>,
     pub hover_menu_name: Option<String>,
@@ -332,6 +389,8 @@ impl CosmoDownloaderApp {
         let mut initial_url_arg: Option<String> = None;
         let mut cli_view: Option<String> = None;
         let mut screenshot_path: Option<String> = None;
+        let mut wait_probe_for_screenshot = false;
+        let mut cli_folder_per_category: Option<bool> = None;
         let mut custom_scale: Option<f32> = None;
         let mut hover_menu_name: Option<String> = None;
         let mut force_show_add = false;
@@ -364,6 +423,12 @@ impl CosmoDownloaderApp {
                 cli_view = Some(clean.trim_start_matches("--view=").trim_matches('"').trim_matches('\'').to_string());
             } else if clean.starts_with("--screenshot=") {
                 screenshot_path = Some(clean.trim_start_matches("--screenshot=").trim_matches('"').trim_matches('\'').to_string());
+            } else if clean == "--wait-probe" {
+                wait_probe_for_screenshot = true;
+            } else if clean == "--folder-per-category" {
+                cli_folder_per_category = Some(true);
+            } else if clean == "--no-folder-per-category" {
+                cli_folder_per_category = Some(false);
             } else if clean.starts_with("--scale=") {
                 custom_scale = clean.trim_start_matches("--scale=").trim_matches('"').trim_matches('\'').parse().ok();
             } else if clean.starts_with("--hover-menu=") {
@@ -413,7 +478,13 @@ impl CosmoDownloaderApp {
         let start_minimized_arg = std::env::args().any(|a| a == "--minimized" || a == "--daemon");
         let is_main_open = Arc::new(AtomicBool::new(!start_minimized_arg && !is_popup_arg));
 
-        let db = Database::open_default().unwrap_or_else(|_| Database::open_in_memory().unwrap());
+        let db = match Database::open_default() {
+            Ok(db) => db,
+            Err(err) => {
+                platform::log_daemon(&format!("ERROR: Failed to open default SQLite DB ({}); falling back to in-memory DB", err));
+                Database::open_in_memory().unwrap()
+            }
+        };
         let (event_tx, event_rx) = mpsc::channel(128);
         let queue = Arc::new(QueueManager::new(db.clone(), 3, 0, event_tx));
         set_global_queue(Arc::clone(&queue));
@@ -436,7 +507,9 @@ impl CosmoDownloaderApp {
             let ctx_wake = cc.egui_ctx.clone();
             let ctx_wake_dl = cc.egui_ctx.clone();
             let ctx_wake_quit = cc.egui_ctx.clone();
-            let is_main_open_wake = Arc::clone(&is_main_open);
+            let ipc_bridge_tx = bridge_tx.clone();
+            let ipc_show_tx = show_tx.clone();
+            let ctx_wake_ipc = cc.egui_ctx.clone();
             let bridge_server = BridgeServer::new(Arc::clone(&queue), 42424)
                 .with_notifier(bridge_tx)
                 .with_show_notifier(show_tx)
@@ -450,14 +523,11 @@ impl CosmoDownloaderApp {
                     ctx_wake.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
                 })
                 .with_download_wake_callback(move || {
-                    #[cfg(windows)]
-                    platform::windows::grant_foreground_permission();
-                    if !is_main_open_wake.load(Ordering::Relaxed) {
-                        #[cfg(windows)]
-                        platform::windows::show_download_popup_window();
-                        ctx_wake_dl.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx_wake_dl.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    }
+                    // Never show or resize the root window to 560x350 here before the UI thread
+                    // runs show_download_dialog() and checks deduplication; otherwise suppressed
+                    // duplicate/active URLs leave a 560x350 Main Dashboard stuck on screen.
+                    platform::grant_foreground_permission();
+                    platform::wake_hidden_event_loop();
                     ctx_wake_dl.request_repaint();
                 });
 
@@ -466,6 +536,35 @@ impl CosmoDownloaderApp {
                 let _ = bridge_server.run(bridge_cancel).await;
                 ctx_wake_quit.request_repaint();
             });
+
+            // Poll fallback IPC directory used when native-host or second instance cannot reach HTTP bridge in time
+            if let Some(base) = directories::BaseDirs::new() {
+                let ipc_dir = base.data_local_dir().join("CosmoDownloader").join("ipc_requests");
+                let _ = std::fs::create_dir_all(&ipc_dir);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let (reqs, show_req) = drain_ipc_requests_dir(&ipc_dir);
+                        if show_req {
+                            let _ = ipc_show_tx.send(()).await;
+                            #[cfg(windows)]
+                            platform::show_main_window();
+                            ctx_wake_ipc.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            ctx_wake_ipc.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                            ctx_wake_ipc.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            ctx_wake_ipc.request_repaint();
+                        }
+                        if !reqs.is_empty() {
+                            for r in reqs {
+                                let _ = ipc_bridge_tx.send(r).await;
+                            }
+                            platform::grant_foreground_permission();
+                            platform::wake_hidden_event_loop();
+                            ctx_wake_ipc.request_repaint();
+                        }
+                    }
+                });
+            }
         }
 
         let (autostart, reg_start_minimized) = platform::get_autostart_info();
@@ -474,6 +573,7 @@ impl CosmoDownloaderApp {
             saved_speed_bps,
             saved_conns,
             saved_save_dir,
+            saved_folder_per_cat,
             saved_proxy,
             saved_clip,
             saved_notify,
@@ -484,6 +584,8 @@ impl CosmoDownloaderApp {
             saved_dont_complete,
             saved_theme,
             saved_cat_dirs,
+            saved_scheduler,
+            saved_schedule_use_12h,
         ) = {
             let rt = tokio::runtime::Handle::current();
             rt.block_on(async {
@@ -517,6 +619,13 @@ impl CosmoDownloaderApp {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
+                let folder_per_cat = db
+                    .get_setting("folder_per_category")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|v| v == "true")
+                    .unwrap_or(false);
                 let proxy = db
                     .get_setting("proxy_url")
                     .await
@@ -574,16 +683,38 @@ impl CosmoDownloaderApp {
                     .unwrap_or(false);
                 let ui_theme = db.get_setting("ui_theme").await.ok().flatten();
                 let mut cat_dirs = HashMap::new();
-                for cat_key in ["video", "music", "documents", "compressed", "programs", "general"] {
+                for cat_key in ["video", "music", "documents", "compressed", "programs", "other", "general"] {
                     let setting_k = format!("category_dir_{}", cat_key);
                     if let Ok(Some(val)) = db.get_setting(&setting_k).await {
-                        if !val.trim().is_empty() {
-                            cat_dirs.insert(cat_key.to_string(), val);
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            let norm = trimmed.replace('/', "\\").to_ascii_lowercase();
+                            // Ignore legacy auto-saved Windows Documents/Videos/Music library paths
+                            let is_legacy_library = !norm.contains("\\downloads")
+                                && ((cat_key == "documents" && norm.ends_with("\\documents"))
+                                    || (cat_key == "video" && norm.ends_with("\\videos"))
+                                    || (cat_key == "music" && norm.ends_with("\\music")));
+                            if !is_legacy_library {
+                                let target_key = if cat_key == "general" { "other" } else { cat_key };
+                                cat_dirs.entry(target_key.to_string()).or_insert_with(|| trimmed.to_string());
+                            }
                         }
                     }
                 }
 
+                let _ = db.set_setting("scheduler_enabled", "false").await;
+                let saved_sched = rustget_core::SchedulerConfig::default();
+
+                let saved_sched_12h = db
+                    .get_setting("schedule_time_format")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|v| v.trim().eq_ignore_ascii_case("12h"))
+                    .unwrap_or(false);
+
                 queue.set_max_concurrent(max_c).await;
+                queue.set_scheduler_config(saved_sched.clone()).await;
                 queue.set_global_speed_limit(speed_bps).await;
                 if !proxy.trim().is_empty() {
                     queue.set_proxy(Some(proxy.clone())).await;
@@ -594,6 +725,7 @@ impl CosmoDownloaderApp {
                     speed_bps,
                     conns,
                     save_dir,
+                    folder_per_cat,
                     proxy,
                     clip,
                     notify,
@@ -604,6 +736,8 @@ impl CosmoDownloaderApp {
                     dont_complete,
                     ui_theme,
                     cat_dirs,
+                    saved_sched,
+                    saved_sched_12h,
                 )
             })
         };
@@ -641,25 +775,34 @@ impl CosmoDownloaderApp {
             false
         };
 
-        let initial_downloads = {
+        let (initial_downloads, initial_schedules) = {
             let rt = tokio::runtime::Handle::current();
             rt.block_on(async {
-                queue.db().list_downloads(None).await.unwrap_or_default()
+                if !daemon_online {
+                    let _ = queue.recover_interrupted_downloads().await;
+                    queue
+                        .reconcile_schedules_on_startup_at(chrono::Local::now())
+                        .await;
+                }
+                let dls = queue.db().list_downloads(None).await.unwrap_or_default();
+                let sched_vec = queue
+                    .db()
+                    .list_file_schedules()
+                    .await
+                    .unwrap_or_default();
+                let sched_map: HashMap<String, rustget_core::FileSchedule> = sched_vec
+                    .into_iter()
+                    .map(|s| (s.download_id.clone(), s))
+                    .collect();
+                (dls, sched_map)
             })
         };
 
         let initial_category = {
             let rt = tokio::runtime::Handle::current();
             rt.block_on(async {
-                match queue.db().get_setting("ui_selected_category").await.unwrap_or(None).as_deref() {
-                    Some("video") => CategoryFilter::Video,
-                    Some("music") => CategoryFilter::Music,
-                    Some("documents") => CategoryFilter::Documents,
-                    Some("compressed") => CategoryFilter::Compressed,
-                    Some("programs") => CategoryFilter::Programs,
-                    Some("other") => CategoryFilter::Other,
-                    _ => CategoryFilter::All,
-                }
+                let _ = queue.db().set_setting("ui_selected_category", "all").await;
+                CategoryFilter::All
             })
         };
 
@@ -708,11 +851,11 @@ impl CosmoDownloaderApp {
 
             add_url: String::new(),
             add_filename: String::new(),
-            add_category: "General".to_string(),
+            add_category: "Other".to_string(),
             add_save_dir: if !saved_save_dir.trim().is_empty() {
                 saved_save_dir.clone()
             } else {
-                Category::General.default_dir().to_string_lossy().to_string()
+                Category::Other.default_dir_for(cli_folder_per_category.unwrap_or(saved_folder_per_cat)).to_string_lossy().to_string()
             },
             add_connections: saved_conns,
             add_speed_limit_kb: 0,
@@ -731,9 +874,11 @@ impl CosmoDownloaderApp {
             category_save_dirs: saved_cat_dirs,
 
             setting_max_concurrent: saved_max_conc,
+            setting_scheduler: saved_scheduler,
             setting_global_speed_kb: saved_speed_bps / 1024,
             setting_default_connections: saved_conns,
             setting_default_save_dir: saved_save_dir,
+            setting_folder_per_category: cli_folder_per_category.unwrap_or(saved_folder_per_cat),
             setting_proxy_url: saved_proxy,
             setting_clipboard_monitor: saved_clip,
             setting_notifications_enabled: saved_notify,
@@ -745,6 +890,9 @@ impl CosmoDownloaderApp {
             setting_dont_show_complete_dialog: saved_dont_complete,
             is_main_window_open: is_main_open,
             options_dialog_state: None,
+            file_schedules: initial_schedules,
+            schedule_dialog_state: None,
+            setting_schedule_use_12h: saved_schedule_use_12h,
 
             has_tray_icon,
             tray_tx,
@@ -759,19 +907,27 @@ impl CosmoDownloaderApp {
             shutting_down: false,
             initial_minimized_handled: false,
             screenshot_path,
+            wait_probe_for_screenshot,
             frame_counter: 0,
             custom_scale,
             hover_menu_name,
         };
 
         if let Some(ref view) = cli_view {
+            let dl_dir = rustget_core::windows_downloads_dir().to_string_lossy().to_string();
+            let dl_target = rustget_core::windows_downloads_dir()
+                .join("100MB.bin")
+                .to_string_lossy()
+                .to_string();
             let mut wnd = DownloadWindowState::new(
                 "https://speed.hetzner.de/100MB.bin".to_string(),
                 "100MB.bin".to_string(),
-                "General".to_string(),
-                "C:\\Users\\steam\\Downloads".to_string(),
+                "Other".to_string(),
+                dl_dir,
             );
-            wnd.target_path = "C:\\Users\\steam\\Downloads\\100MB.bin".to_string();
+            wnd.probe_rx = None;
+            wnd.info_status = crate::dialogs::download_window::InfoLookupStatus::Success;
+            wnd.target_path = dl_target;
             match view.as_str() {
                 "downloading" => {
                     wnd.stage = DownloadWindowStage::Downloading;
@@ -793,10 +949,27 @@ impl CosmoDownloaderApp {
                 }
                 "complete" => {
                     wnd.stage = DownloadWindowStage::Complete;
-                    wnd.downloaded_bytes = 284_340_000;
-                    wnd.total_bytes = Some(284_340_000);
-                    wnd.disp_downloaded = 284_340_000;
-                    wnd.disp_total = Some(284_340_000);
+                    wnd.downloaded_bytes = 93_113_549;
+                    wnd.total_bytes = Some(93_113_549);
+                    wnd.disp_downloaded = 93_113_549;
+                    wnd.disp_total = Some(93_113_549);
+                    wnd.completed_elapsed = Some(Duration::from_secs_f64(12.0));
+                }
+                "complete_unknown_time" => {
+                    wnd.stage = DownloadWindowStage::Complete;
+                    wnd.downloaded_bytes = 93_113_549;
+                    wnd.total_bytes = Some(93_113_549);
+                    wnd.disp_downloaded = 93_113_549;
+                    wnd.disp_total = Some(93_113_549);
+                    wnd.completed_elapsed = None;
+                }
+                "onedrive_info" => {
+                    wnd.stage = DownloadWindowStage::Info;
+                    wnd.url = "https://example.com/report.pdf".to_string();
+                    wnd.filename = "report.pdf".to_string();
+                    wnd.category = "Documents".to_string();
+                    wnd.file_size = Some(4_718_592);
+                    wnd.save_dir = "C:\\Users\\steam\\OneDrive\\Downloads".to_string();
                 }
                 "failed" => {
                     wnd.stage = DownloadWindowStage::Failed {
@@ -889,6 +1062,7 @@ impl CosmoDownloaderApp {
             let d_req = DownloadDialogRequest {
                 url: req.url,
                 filename: req.filename,
+                title: req.title,
                 cookies: req.cookies,
                 referer: req.referer,
                 user_agent: req.user_agent,
@@ -921,17 +1095,56 @@ impl CosmoDownloaderApp {
         direct_graceful_shutdown();
     }
 
+    pub fn refresh_file_schedules(&mut self) {
+        let q = Arc::clone(&self.queue);
+        let sched_list = {
+            let rt = tokio::runtime::Handle::current();
+            rt.block_on(async { q.db().list_file_schedules().await.unwrap_or_default() })
+        };
+        self.file_schedules = sched_list
+            .into_iter()
+            .map(|s| (s.download_id.clone(), s))
+            .collect();
+    }
+
     pub fn refresh_downloads(&mut self) {
         let q = Arc::clone(&self.queue);
-        let downloads = {
+        let (downloads, sched_list) = {
             let rt = tokio::runtime::Handle::current();
             rt.block_on(async {
-                q.db().list_downloads(None).await.unwrap_or_default()
+                let dls = q.db().list_downloads(None).await.unwrap_or_default();
+                let scheds = q.db().list_file_schedules().await.unwrap_or_default();
+                (dls, scheds)
             })
         };
         let valid_ids: HashSet<&str> = downloads.iter().map(|d| d.id.as_str()).collect();
         self.selected_ids.retain(|id| valid_ids.contains(id.as_str()));
+        let active_ids: HashSet<&str> = downloads
+            .iter()
+            .filter(|d| d.status == "downloading")
+            .map(|d| d.id.as_str())
+            .collect();
+        self.active_progress.retain(|id, _| active_ids.contains(id.as_str()));
+        self.ema_speeds.retain(|id, _| active_ids.contains(id.as_str()));
+        self.file_schedules = sched_list
+            .into_iter()
+            .filter(|s| valid_ids.contains(s.download_id.as_str()))
+            .map(|s| (s.download_id.clone(), s))
+            .collect();
         self.downloads = downloads;
+    }
+
+    pub fn default_dir_for_category(&self, cat: Category) -> String {
+        if !self.setting_default_save_dir.trim().is_empty() {
+            let base = PathBuf::from(self.setting_default_save_dir.trim());
+            if self.setting_folder_per_category && cat != Category::Other {
+                return base.join(cat.name()).to_string_lossy().to_string();
+            }
+            return base.to_string_lossy().to_string();
+        }
+        cat.default_dir_for(self.setting_folder_per_category)
+            .to_string_lossy()
+            .to_string()
     }
 
     pub fn resolve_save_dir_for_category(&self, cat: Category) -> String {
@@ -941,10 +1154,7 @@ impl CosmoDownloaderApp {
                 return saved.clone();
             }
         }
-        if !self.setting_default_save_dir.trim().is_empty() {
-            return self.setting_default_save_dir.clone();
-        }
-        cat.default_dir().to_string_lossy().to_string()
+        self.default_dir_for_category(cat)
     }
 
     pub fn spawn_size_probe(&mut self) {
@@ -1121,8 +1331,12 @@ impl CosmoDownloaderApp {
                     }
                     c.request_repaint();
                 }
-                #[cfg(windows)]
-                platform::windows::show_download_popup_window();
+                if self.is_popup_mode && existing_idx == 0 {
+                    platform::show_root_popup_window();
+                } else {
+                    let pos = self.download_windows[existing_idx].window_pos.map(|p| (p.x, p.y));
+                    platform::focus_child_dialog_window(pos);
+                }
                 return;
             } else if recent_open {
                 platform::log_daemon(&format!(
@@ -1151,8 +1365,12 @@ impl CosmoDownloaderApp {
                         }
                         c.request_repaint();
                     }
-                    #[cfg(windows)]
-                    platform::windows::show_download_popup_window();
+                    if self.is_popup_mode && existing_idx == 0 {
+                        platform::show_root_popup_window();
+                    } else {
+                        let pos = self.download_windows[existing_idx].window_pos.map(|p| (p.x, p.y));
+                        platform::focus_child_dialog_window(pos);
+                    }
                 }
                 return;
             }
@@ -1227,7 +1445,11 @@ impl CosmoDownloaderApp {
                 String::new()
             }
         } else if let Ok(parsed) = url::Url::parse(&clean_url) {
-            let name = rustget_core::probe::extract_filename(&reqwest::header::HeaderMap::new(), &parsed);
+            let name = rustget_core::probe::resolve_filename_with_title(
+                &reqwest::header::HeaderMap::new(),
+                &parsed,
+                req.title.as_deref(),
+            );
             rustget_core::probe::sanitize_filename(&name)
         } else {
             String::new()
@@ -1243,12 +1465,16 @@ impl CosmoDownloaderApp {
         let cat = if rustget_core::youtube::is_streaming_site(&clean_url) {
             if filename.is_empty() || filename.eq_ignore_ascii_case("watch") {
                 filename = if is_audio_req {
-                    "YouTube_Audio.mp3".to_string()
+                    "download.mp3".to_string()
                 } else {
-                    "YouTube_Video.mp4".to_string()
+                    "download.mp4".to_string()
                 };
             } else if !filename.contains('.') {
                 filename.push_str(if is_audio_req { ".mp3" } else { ".mp4" });
+            } else if is_audio_req && filename.to_ascii_lowercase().ends_with(".mp4") {
+                let mut pb = PathBuf::from(&filename);
+                pb.set_extension("mp3");
+                filename = pb.to_string_lossy().to_string();
             }
             if is_audio_req {
                 Category::Music
@@ -1258,7 +1484,7 @@ impl CosmoDownloaderApp {
         } else if !filename.is_empty() {
             categorize(Some(&filename), None)
         } else {
-            Category::General
+            Category::Other
         };
 
         let save_dir = self.resolve_save_dir_for_category(cat);
@@ -1269,6 +1495,8 @@ impl CosmoDownloaderApp {
             cat.name().to_string(),
             save_dir,
         );
+        wnd.folder_per_category = self.setting_folder_per_category;
+        wnd.page_title = req.title.clone();
         wnd.apply_requested_quality(
             req.quality.clone(),
             req.format_id.clone(),
@@ -1279,6 +1507,18 @@ impl CosmoDownloaderApp {
         wnd.cookies = req.cookies.clone();
         wnd.referer = req.referer.clone();
         wnd.user_agent = req.user_agent.clone();
+        wnd.proxy_url = if self.setting_proxy_url.trim().is_empty() {
+            None
+        } else {
+            Some(self.setting_proxy_url.trim().to_string())
+        };
+        if (wnd.cookies.is_some() || wnd.referer.is_some() || wnd.user_agent.is_some() || wnd.proxy_url.is_some())
+            && !clean_url.is_empty()
+            && !rustget_core::youtube::is_streaming_site(&clean_url)
+            && !rustget_core::torrent::is_torrent_url(&clean_url)
+        {
+            wnd.start_generic_probe();
+        }
         wnd.connections = req.num_segments.unwrap_or(self.setting_default_connections).clamp(1, 32);
         wnd.cascade_index = cascade_idx;
         wnd.window_pos = Some(win_pos);
@@ -1290,15 +1530,18 @@ impl CosmoDownloaderApp {
 
         let new_idx = self.download_windows.len();
         let _dialog_id = wnd.dialog_id.clone();
+        let wnd_filename = wnd.filename.clone();
         self.download_windows.push(wnd);
         platform::log_daemon(&format!("STEP: dialog window created: idx={}, url='{}'", new_idx, clean_url));
         platform::log_daemon(&format!("STEP: dialog view/view-model created and bound: idx={}, url='{}'", new_idx, clean_url));
 
-        // Keep internal add fields updated for size probe
+        // Keep internal add fields synchronized with the active dialog (never leak stale filenames)
         self.add_url = clean_url;
+        self.add_filename = wnd_filename;
         self.add_category = cat.name().to_string();
         self.add_save_dir = self.resolve_save_dir_for_category(cat);
-        self.spawn_size_probe();
+        self.size_probe_rx = None;
+        self.add_is_probing = false;
 
         platform::log_daemon(&format!(
             "DIALOG_OPEN: Created dialog idx={} for key '{}' at ({}, {}) [cascade={}]",
@@ -1313,33 +1556,12 @@ impl CosmoDownloaderApp {
         let main_open = self.is_main_window_open.load(Ordering::Relaxed) && !self.is_popup_mode;
         if !main_open {
             self.is_popup_mode = true;
-            #[cfg(windows)]
             if open_count == 0 {
-                platform::windows::show_download_popup_window();
+                platform::show_root_popup_window();
             }
             if let Some(c) = ctx {
                 if open_count == 0 {
-                    c.send_viewport_cmd(egui::ViewportCommand::Title(DOWNLOAD_FILE_INFO_TITLE.to_string()));
-                    c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    c.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    c.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
-                    c.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-                    c.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
-                        crate::dialogs::download_window::DOWNLOAD_WINDOW_WIDTH,
-                        crate::dialogs::download_window::DOWNLOAD_WINDOW_HEIGHT,
-                    )));
-                    c.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::new(
-                        crate::dialogs::download_window::DOWNLOAD_WINDOW_WIDTH,
-                        crate::dialogs::download_window::DOWNLOAD_WINDOW_HEIGHT,
-                    )));
-                    c.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                        crate::dialogs::download_window::DOWNLOAD_WINDOW_WIDTH,
-                        crate::dialogs::download_window::DOWNLOAD_WINDOW_HEIGHT,
-                    )));
-                    c.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
-                    let (cx, cy) = platform::get_dialog_center_pos(false, crate::dialogs::download_window::DOWNLOAD_WINDOW_WIDTH, crate::dialogs::download_window::DOWNLOAD_WINDOW_HEIGHT);
-                    c.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(cx, cy)));
+                    self.apply_root_popup_viewport_chrome(c);
                 } else {
                     let vp_id = egui::ViewportId::from_hash_of(format!("dl_window_{}", _dialog_id));
                     c.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
@@ -1349,8 +1571,7 @@ impl CosmoDownloaderApp {
         } else {
             // Main window is already open: show the "Download File Info" popup in an independent viewport window
             self.download_windows[new_idx].is_open = true;
-            #[cfg(windows)]
-            platform::windows::grant_foreground_permission();
+            platform::grant_foreground_permission();
             if let Some(c) = ctx {
                 let vp_id = egui::ViewportId::from_hash_of(format!("dl_window_{}", _dialog_id));
                 c.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
@@ -1427,15 +1648,32 @@ impl CosmoDownloaderApp {
         wnd.error_message = None;
 
         let chosen_cat = Category::from_name(&wnd.category);
+        let default_for_chosen = chosen_cat.map(|c| {
+            if !self.setting_default_save_dir.trim().is_empty() {
+                let base = PathBuf::from(self.setting_default_save_dir.trim());
+                if self.setting_folder_per_category && c != Category::Other {
+                    base.join(c.name()).to_string_lossy().to_string()
+                } else {
+                    base.to_string_lossy().to_string()
+                }
+            } else {
+                c.default_dir_for(self.setting_folder_per_category)
+                    .to_string_lossy()
+                    .to_string()
+            }
+        });
+        let wnd = &mut self.download_windows[window_idx];
         if wnd.remember_category && !wnd.save_dir.trim().is_empty() {
             if let Some(cat) = chosen_cat {
-                let key = cat.name().to_ascii_lowercase();
                 let dir_val = wnd.save_dir.trim().to_string();
-                self.category_save_dirs.insert(key.clone(), dir_val.clone());
-                let db = self.queue.db().clone();
-                tokio::spawn(async move {
-                    let _ = db.set_setting(&format!("category_dir_{}", key), &dir_val).await;
-                });
+                if default_for_chosen.as_deref() != Some(dir_val.as_str()) {
+                    let key = cat.name().to_ascii_lowercase();
+                    self.category_save_dirs.insert(key.clone(), dir_val.clone());
+                    let db = self.queue.db().clone();
+                    tokio::spawn(async move {
+                        let _ = db.set_setting(&format!("category_dir_{}", key), &dir_val).await;
+                    });
+                }
             }
         }
 
@@ -1463,6 +1701,20 @@ impl CosmoDownloaderApp {
         self.active_popup_target_path = wnd.target_path.clone();
         self.active_popup_filename = wnd.filename.clone();
         self.active_popup_url = url.clone();
+
+        // Seed any partial bytes already present on disk before starting/resuming
+        let mut disk_existing = rustget_core::youtube::compute_existing_disk_bytes(&out_path);
+        for ext in [".cosmo.part", ".part"] {
+            let mut p_os = out_path.as_os_str().to_os_string();
+            p_os.push(ext);
+            if let Ok(m) = std::fs::metadata(PathBuf::from(p_os)) {
+                disk_existing = disk_existing.max(m.len());
+            }
+        }
+        let initial_planned_total = wnd.total_bytes.or(wnd.file_size);
+        wnd.seed_resume_state(disk_existing, initial_planned_total);
+        let seeded_done = wnd.downloaded_bytes;
+
         opt.output_path = Some(out_path);
 
         opt.cookie = wnd.cookies.clone().or_else(|| self.add_cookies.take());
@@ -1476,13 +1728,24 @@ impl CosmoDownloaderApp {
         tokio::spawn(async move {
             let res = if start_paused {
                 if let Ok(id) = q.add_download(opt, chosen_cat, speed_bps).await {
+                    if seeded_done > 0 || initial_planned_total.is_some() {
+                        let _ = q.db().update_progress(&id, seeded_done, initial_planned_total).await;
+                    }
                     let _ = q.pause(&id).await;
                     Ok(id)
                 } else {
                     Err(())
                 }
             } else {
-                q.start_download_immediately(opt, chosen_cat, speed_bps).await.map_err(|_| ())
+                match q.start_download_immediately(opt, chosen_cat, speed_bps).await {
+                    Ok(id) => {
+                        if seeded_done > 0 || initial_planned_total.is_some() {
+                            let _ = q.db().update_progress(&id, seeded_done, initial_planned_total).await;
+                        }
+                        Ok(id)
+                    }
+                    Err(_) => Err(()),
+                }
             };
 
             if let Ok(id) = res {
@@ -1492,14 +1755,23 @@ impl CosmoDownloaderApp {
 
         if start_paused {
             wnd.stage = DownloadWindowStage::Paused;
-            platform::set_taskbar_progress(platform::TBPF_PAUSED, 0, 100);
         } else {
-            wnd.stage = DownloadWindowStage::Downloading;
-            platform::set_taskbar_progress(platform::TBPF_NORMAL, 0, 100);
+            wnd.mark_download_started(Instant::now());
+            wnd.stage = if seeded_done > 0 {
+                DownloadWindowStage::Downloading
+            } else {
+                DownloadWindowStage::Connecting
+            };
         }
+        let (tb_flags, tb_done, tb_tot) =
+            crate::dialogs::download_window::compute_taskbar_progress_args(&wnd.stage, wnd.disp_ratio);
+        platform::set_taskbar_progress(tb_flags, tb_done, tb_tot);
         wnd.is_open = true;
 
         let fname = wnd.filename.clone();
+        // Ensure any newly started download is always visible in the main download history
+        self.selected_status = nav_rail::StatusFilter::All;
+        self.selected_category = CategoryFilter::All;
         platform::show_desktop_notification("Cosmo Downloader", &format!("Download started: {}", fname));
         true
     }
@@ -1532,12 +1804,12 @@ impl CosmoDownloaderApp {
                 let target_did = dialog_id.to_string();
                 if self.is_popup_mode && self.download_windows.first().map(|w| w.dialog_id.as_str()) == Some(dialog_id) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    platform::minimize_root_popup_window();
                 } else {
                     let vp_id = egui::ViewportId::from_hash_of(format!("dl_window_{}", target_did));
                     ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Minimized(true));
+                    platform::minimize_child_dialog_window();
                 }
-                #[cfg(windows)]
-                platform::windows::minimize_dialog_window();
             }
             DownloadWindowOutcome::StartDownload => {
                 platform::log_daemon(&format!("STEP: Start pressed: dialog_id='{}'", dialog_id));
@@ -1563,16 +1835,17 @@ impl CosmoDownloaderApp {
                 }
             }
             DownloadWindowOutcome::UrlChanged => {
-                let cat_opt = {
+                let (cat_opt, new_url, new_fname) = {
                     let wnd = &mut self.download_windows[window_idx];
                     wnd.error_message = None;
-                    Category::from_name(&wnd.category)
+                    (Category::from_name(&wnd.category), wnd.url.clone(), wnd.filename.clone())
                 };
+                self.add_url = new_url;
+                self.add_filename = new_fname;
                 if let Some(c) = cat_opt {
                     let dir = self.resolve_save_dir_for_category(c);
                     self.download_windows[window_idx].save_dir = dir;
                 }
-                self.spawn_size_probe();
             }
             DownloadWindowOutcome::CategoryChanged => {
                 let cat_opt = Category::from_name(&self.download_windows[window_idx].category);
@@ -1586,28 +1859,49 @@ impl CosmoDownloaderApp {
             }
             DownloadWindowOutcome::Pause => {
                 let wnd = &mut self.download_windows[window_idx];
+                wnd.mark_download_paused(Instant::now());
                 wnd.stage = DownloadWindowStage::Paused;
+                wnd.disp_downloaded = wnd.downloaded_bytes;
+                wnd.disp_total = wnd.total_bytes;
                 let tid = wnd.task_id.clone();
-                let tid_task = tid.clone();
-                let q = Arc::clone(&self.queue);
-                tokio::spawn(async move {
-                    let _ = q.pause(&tid_task).await;
-                });
-                platform::set_taskbar_progress(platform::TBPF_PAUSED, wnd.disp_downloaded, wnd.disp_total.unwrap_or(0));
+                // Ordered "last click wins" request so rapid Pause/Resume clicks can't race.
+                self.queue.request_pause(&tid);
+                let (tb_flags, tb_done, tb_tot) =
+                    crate::dialogs::download_window::compute_taskbar_progress_args(&wnd.stage, wnd.disp_ratio);
+                platform::set_taskbar_progress(tb_flags, tb_done, tb_tot);
                 if let Some(d) = self.downloads.iter_mut().find(|d| d.id == tid) {
                     d.status = "paused".to_string();
+                    d.downloaded_bytes = d.downloaded_bytes.max(wnd.downloaded_bytes);
+                    if d.total_size.is_none() {
+                        d.total_size = wnd.total_bytes;
+                    }
                 }
             }
             DownloadWindowOutcome::Resume => {
                 let wnd = &mut self.download_windows[window_idx];
-                wnd.stage = DownloadWindowStage::Downloading;
                 let tid = wnd.task_id.clone();
-                let tid_task = tid.clone();
-                let q = Arc::clone(&self.queue);
-                tokio::spawn(async move {
-                    let _ = q.resume(&tid_task).await;
-                });
-                platform::set_taskbar_progress(platform::TBPF_NORMAL, wnd.disp_downloaded, wnd.disp_total.unwrap_or(0));
+                let db_floor = self
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == tid)
+                    .map(|d| (d.downloaded_bytes, d.total_size))
+                    .unwrap_or((0, None));
+                let disk_bytes = if !wnd.target_path.is_empty() {
+                    rustget_core::youtube::compute_existing_disk_bytes(std::path::Path::new(&wnd.target_path))
+                } else {
+                    0
+                };
+                wnd.seed_resume_state(db_floor.0.max(disk_bytes), db_floor.1.or(wnd.total_bytes));
+                wnd.mark_download_resumed(Instant::now());
+                wnd.stage = if wnd.downloaded_bytes > 0 {
+                    DownloadWindowStage::Downloading
+                } else {
+                    DownloadWindowStage::Connecting
+                };
+                self.queue.request_resume(&tid);
+                let (tb_flags, tb_done, tb_tot) =
+                    crate::dialogs::download_window::compute_taskbar_progress_args(&wnd.stage, wnd.disp_ratio);
+                platform::set_taskbar_progress(tb_flags, tb_done, tb_tot);
                 if let Some(d) = self.downloads.iter_mut().find(|d| d.id == tid) {
                     d.status = "downloading".to_string();
                 }
@@ -1626,21 +1920,12 @@ impl CosmoDownloaderApp {
                         // Main window remains open
                     } else {
                         let has_active_downloads = self.downloads.iter().any(|d| d.status == "downloading" || d.status == "queued")
-                            || !self.active_progress.is_empty();
-                        if !has_active_downloads {
-                            if self.setting_minimize_to_tray && self.has_tray_icon {
-                                self.is_popup_mode = false;
-                                self.is_main_window_open.store(false, Ordering::Relaxed);
-                                platform::hide_main_window();
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                            } else {
-                                self.perform_graceful_shutdown();
-                            }
-                        } else if self.setting_minimize_to_tray && self.has_tray_icon {
-                            self.is_popup_mode = false;
-                            self.is_main_window_open.store(false, Ordering::Relaxed);
-                            platform::hide_main_window();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            || !self.active_progress.is_empty()
+                            || !self.file_schedules.is_empty();
+                        if has_active_downloads || (self.setting_minimize_to_tray && self.has_tray_icon) {
+                            self.hide_root_window_to_tray(ctx);
+                        } else {
+                            self.perform_graceful_shutdown();
                         }
                     }
                 }
@@ -1675,6 +1960,7 @@ impl CosmoDownloaderApp {
                     let part2 = format!("{}.part", target_p);
                     let _ = std::fs::remove_file(&part1);
                     let _ = std::fs::remove_file(&part2);
+                    let _ = rustget_core::youtube::cleanup_and_verify_temp_stream_files(std::path::Path::new(&target_p));
                     let _ = std::fs::remove_file(&target_p);
                 });
                 if let Some(d) = self.downloads.iter_mut().find(|d| d.id == tid) {
@@ -1688,21 +1974,12 @@ impl CosmoDownloaderApp {
                         // Main window remains open
                     } else {
                         let has_active_downloads = self.downloads.iter().any(|d| d.status == "downloading" || d.status == "queued")
-                            || !self.active_progress.is_empty();
-                        if !has_active_downloads {
-                            if self.setting_minimize_to_tray && self.has_tray_icon {
-                                self.is_popup_mode = false;
-                                self.is_main_window_open.store(false, Ordering::Relaxed);
-                                platform::hide_main_window();
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                            } else {
-                                self.perform_graceful_shutdown();
-                            }
-                        } else if self.setting_minimize_to_tray && self.has_tray_icon {
-                            self.is_popup_mode = false;
-                            self.is_main_window_open.store(false, Ordering::Relaxed);
-                            platform::hide_main_window();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            || !self.active_progress.is_empty()
+                            || !self.file_schedules.is_empty();
+                        if has_active_downloads || (self.setting_minimize_to_tray && self.has_tray_icon) {
+                            self.hide_root_window_to_tray(ctx);
+                        } else {
+                            self.perform_graceful_shutdown();
                         }
                     }
                 }
@@ -1717,13 +1994,26 @@ impl CosmoDownloaderApp {
             }
             DownloadWindowOutcome::Retry => {
                 let wnd = &mut self.download_windows[window_idx];
-                wnd.stage = DownloadWindowStage::Downloading;
                 let tid = wnd.task_id.clone();
+                let disk_bytes = if !wnd.target_path.is_empty() {
+                    rustget_core::youtube::compute_existing_disk_bytes(std::path::Path::new(&wnd.target_path))
+                } else {
+                    0
+                };
+                wnd.seed_resume_state(disk_bytes, wnd.total_bytes);
+                wnd.mark_download_resumed(Instant::now());
+                wnd.stage = if wnd.downloaded_bytes > 0 {
+                    DownloadWindowStage::Downloading
+                } else {
+                    DownloadWindowStage::Connecting
+                };
                 let q = Arc::clone(&self.queue);
                 tokio::spawn(async move {
                     let _ = q.resume(&tid).await;
                 });
-                platform::set_taskbar_progress(platform::TBPF_NORMAL, wnd.disp_downloaded, wnd.disp_total.unwrap_or(0));
+                let (tb_flags, tb_done, tb_tot) =
+                    crate::dialogs::download_window::compute_taskbar_progress_args(&wnd.stage, wnd.disp_ratio);
+                platform::set_taskbar_progress(tb_flags, tb_done, tb_tot);
             }
             DownloadWindowOutcome::Close => {
                 let target_did = dialog_id.to_string();
@@ -1742,21 +2032,12 @@ impl CosmoDownloaderApp {
                         // Main window remains open
                     } else {
                         let has_active_downloads = self.downloads.iter().any(|d| d.status == "downloading" || d.status == "queued")
-                            || !self.active_progress.is_empty();
-                        if !has_active_downloads {
-                            if self.setting_minimize_to_tray && self.has_tray_icon {
-                                self.is_popup_mode = false;
-                                self.is_main_window_open.store(false, Ordering::Relaxed);
-                                platform::hide_main_window();
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                            } else {
-                                self.perform_graceful_shutdown();
-                            }
-                        } else if self.setting_minimize_to_tray && self.has_tray_icon {
-                            self.is_popup_mode = false;
-                            self.is_main_window_open.store(false, Ordering::Relaxed);
-                            platform::hide_main_window();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            || !self.active_progress.is_empty()
+                            || !self.file_schedules.is_empty();
+                        if has_active_downloads || (self.setting_minimize_to_tray && self.has_tray_icon) {
+                            self.hide_root_window_to_tray(ctx);
+                        } else {
+                            self.perform_graceful_shutdown();
                         }
                     }
                 }
@@ -1780,6 +2061,44 @@ impl CosmoDownloaderApp {
         tokio::spawn(async move {
             let _ = db.set_setting("ui_theme", val).await;
         });
+    }
+
+    fn apply_root_popup_viewport_chrome(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(DOWNLOAD_FILE_INFO_TITLE.to_string()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
+            crate::dialogs::download_window::DOWNLOAD_WINDOW_WIDTH,
+            crate::dialogs::download_window::DOWNLOAD_WINDOW_HEIGHT,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::new(
+            crate::dialogs::download_window::DOWNLOAD_WINDOW_WIDTH,
+            crate::dialogs::download_window::DOWNLOAD_WINDOW_HEIGHT,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+            crate::dialogs::download_window::DOWNLOAD_WINDOW_WIDTH,
+            crate::dialogs::download_window::DOWNLOAD_WINDOW_HEIGHT,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+        let (cx, cy) = platform::get_dialog_center_pos(
+            false,
+            crate::dialogs::download_window::DOWNLOAD_WINDOW_WIDTH,
+            crate::dialogs::download_window::DOWNLOAD_WINDOW_HEIGHT,
+        );
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(cx, cy)));
+    }
+
+    fn hide_root_window_to_tray(&mut self, ctx: &egui::Context) {
+        self.is_popup_mode = false;
+        self.is_main_window_open.store(false, Ordering::SeqCst);
+        platform::remove_popup_topmost();
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        platform::hide_main_window();
+        #[cfg(not(windows))]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn restore_main_window_chrome(&self, ctx: &egui::Context) {
@@ -1840,12 +2159,59 @@ impl CosmoDownloaderApp {
         let also_files = self.delete_also_files;
         for id in &ids {
             self.selected_ids.remove(id);
+            self.active_progress.remove(id);
+            self.ema_speeds.remove(id);
+            self.file_schedules.remove(id);
         }
+        self.downloads.retain(|d| !ids.contains(&d.id));
         tokio::spawn(async move {
             for id in ids {
                 let _ = q.remove(&id, also_files).await;
             }
         });
+    }
+
+    pub fn open_schedule_dialog_for_ids(&mut self, requested_ids: Vec<String>) {
+        if requested_ids.is_empty() {
+            return;
+        }
+        let mut ordered_ids: Vec<String> = Vec::new();
+        for id in &requested_ids {
+            if !ordered_ids.contains(id) {
+                ordered_ids.push(id.clone());
+            }
+        }
+        // If the right-clicked item is part of a multi-selection, ensure all selected non-completed
+        // files in the list are included.
+        if self.selected_ids.contains(&ordered_ids[0]) && self.selected_ids.len() > 1 {
+            for d in &self.downloads {
+                if d.status != "completed"
+                    && self.selected_ids.contains(&d.id)
+                    && !ordered_ids.contains(&d.id)
+                {
+                    ordered_ids.push(d.id.clone());
+                }
+            }
+        }
+
+        let mut target_records: Vec<&DownloadRecord> = Vec::new();
+        for id in &ordered_ids {
+            if let Some(rec) = self.downloads.iter().find(|d| &d.id == id && d.status != "completed") {
+                target_records.push(rec);
+            }
+        }
+        if target_records.is_empty() {
+            return;
+        }
+
+        let existing_sched = target_records
+            .iter()
+            .find_map(|r| self.file_schedules.get(&r.id));
+        self.schedule_dialog_state = Some(ScheduleDialogState::from_records_with_format(
+            &target_records,
+            existing_sched,
+            self.setting_schedule_use_12h,
+        ));
     }
 
     fn resume_all(&self) {
@@ -1854,6 +2220,13 @@ impl CosmoDownloaderApp {
             .downloads
             .iter()
             .filter(|d| d.status == "paused" || d.status == "failed")
+            .filter(|d| {
+                !self
+                    .file_schedules
+                    .get(&d.id)
+                    .map(|fs| !fs.is_active_window)
+                    .unwrap_or(false)
+            })
             .map(|d| d.id.clone())
             .collect();
         tokio::spawn(async move {
@@ -1940,11 +2313,20 @@ impl CosmoDownloaderApp {
             minstart: self.setting_start_minimized,
             tray: self.setting_show_tray_icon,
             mintray: self.setting_minimize_to_tray,
+            max_concurrent: self.setting_max_concurrent,
             threads: self.setting_default_connections,
             speed: speed_val,
             unit: speed_unit,
             folder: self.setting_default_save_dir.clone(),
+            folder_per_category: self.setting_folder_per_category,
             clip: self.clipboard_enabled.load(Ordering::Relaxed),
+            sched_enabled: self.setting_scheduler.enabled,
+            sched_start_hour: self.setting_scheduler.start_hour,
+            sched_start_minute: self.setting_scheduler.start_minute,
+            sched_stop_enabled: self.setting_scheduler.stop_enabled,
+            sched_stop_hour: self.setting_scheduler.stop_hour,
+            sched_stop_minute: self.setting_scheduler.stop_minute,
+            sched_on_complete: self.setting_scheduler.on_complete_action.clone(),
             notif: self.setting_notifications_enabled,
             cwin: !self.setting_dont_show_complete_dialog,
             openmain: self.setting_open_main_on_download_start,
@@ -1955,6 +2337,20 @@ impl CosmoDownloaderApp {
     pub fn open_options_dialog(&mut self) {
         self.init_options_dialog_state();
         self.show_settings_dialog = true;
+    }
+
+    fn start_queue(&self) {
+        let q = Arc::clone(&self.queue);
+        tokio::spawn(async move {
+            let _ = q.start_queue().await;
+        });
+    }
+
+    fn stop_queue(&self) {
+        let q = Arc::clone(&self.queue);
+        tokio::spawn(async move {
+            let _ = q.stop_queue().await;
+        });
     }
 
     pub fn show_main_window(&mut self, reason: MainWindowReason, ctx: &egui::Context) -> bool {
@@ -1985,13 +2381,31 @@ impl CosmoDownloaderApp {
                 }
             }
         }
+        let was_popup_mode = self.is_popup_mode;
         self.is_main_window_open.store(true, Ordering::SeqCst);
         self.is_popup_mode = false;
+        self.selected_status = nav_rail::StatusFilter::All;
+        self.selected_category = CategoryFilter::All;
+        self.refresh_downloads();
         self.restore_main_window_chrome(ctx);
 
-        // When main window is opened, dismiss any popups so dashboard is completely unobstructed
-        for w in &mut self.download_windows {
-            w.is_open = false;
+        // Keep any open Download File Info / progress popups alive when opening the main app!
+        // If transitioning out of standalone tray-popup mode, migrate open popups into
+        // independent child viewports (`dl_window_<id>`) above the main dashboard.
+        self.download_windows.retain(|w| w.is_open);
+        if was_popup_mode && !self.download_windows.is_empty() {
+            let (base_x, base_y) = platform::get_dialog_center_pos(
+                false,
+                crate::dialogs::download_window::DOWNLOAD_WINDOW_WIDTH,
+                crate::dialogs::download_window::DOWNLOAD_WINDOW_HEIGHT,
+            );
+            for (idx, w) in self.download_windows.iter_mut().enumerate() {
+                let offset = ((idx % 5) as f32) * 24.0;
+                w.window_pos = Some(Pos2::new(base_x + offset, base_y + offset));
+                if idx == 0 {
+                    w.has_painted = false;
+                }
+            }
         }
 
         // Send to root viewport
@@ -2124,7 +2538,12 @@ impl eframe::App for CosmoDownloaderApp {
                 let clean = a.trim_matches('"').trim_matches('\'');
                 clean == "--wait-popup"
             });
-            if !wait_for_popup || self.is_popup_mode {
+            let probes_ready = !self.wait_probe_for_screenshot
+                || self.download_windows.iter().all(|w| {
+                    (w.probe_rx.is_none() && w.info_rx.is_none())
+                        || w.created_at.elapsed() >= Duration::from_secs(4)
+                });
+            if (!wait_for_popup || self.is_popup_mode) && probes_ready {
                 self.frame_counter += 1;
                 if self.frame_counter >= 5 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
@@ -2158,13 +2577,12 @@ impl eframe::App for CosmoDownloaderApp {
 
         if !self.initial_minimized_handled {
             self.initial_minimized_handled = true;
-            let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--daemon");
+            let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--daemon" || a == "--autostart");
             if start_minimized {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 if self.setting_minimize_to_tray && self.has_tray_icon {
-                    platform::hide_main_window();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    self.is_main_window_open.store(false, Ordering::Relaxed);
+                    self.hide_root_window_to_tray(ctx);
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
             }
         }
@@ -2207,11 +2625,7 @@ impl eframe::App for CosmoDownloaderApp {
             if self.setting_minimize_to_tray && self.has_tray_icon {
                 platform::log_daemon("Main window close requested -> minimizing to tray");
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                platform::remove_popup_topmost();
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-                platform::hide_main_window();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.is_main_window_open.store(false, Ordering::Relaxed);
+                self.hide_root_window_to_tray(ctx);
                 return;
             } else {
                 self.perform_graceful_shutdown();
@@ -2240,26 +2654,40 @@ impl eframe::App for CosmoDownloaderApp {
                 Ok((sz, suggested_name)) => {
                     self.add_is_probing = false;
                     self.add_file_size = sz;
-                    if let Some(name) = suggested_name {
+                    if let Some(ref name) = suggested_name {
                         let cur_name = self.add_filename.trim().to_ascii_lowercase();
-                        if cur_name == "download"
+                        if cur_name.is_empty()
+                            || cur_name == "download"
                             || cur_name == "download.bin"
                             || !self.add_filename.contains('.')
                             || (name.contains('.') && !cur_name.contains('.'))
                         {
                             self.add_filename = name.clone();
-                            let cat = categorize(Some(&name), None);
+                            let cat = categorize(Some(name), None);
                             self.add_category = cat.name().to_string();
                             self.add_save_dir = self.resolve_save_dir_for_category(cat);
                         }
                     }
-                    if let Some(last_wnd) = self.download_windows.iter_mut().rev().find(|w| w.stage == DownloadWindowStage::Info) {
+                    let probed_url = self.add_url.trim().to_string();
+                    if let Some(last_wnd) = self
+                        .download_windows
+                        .iter_mut()
+                        .rev()
+                        .find(|w| w.stage == DownloadWindowStage::Info && w.url.trim() == probed_url)
+                    {
                         last_wnd.file_size = sz;
                         last_wnd.is_probing = false;
-                        if !self.add_filename.is_empty() {
-                            last_wnd.filename = self.add_filename.clone();
-                            last_wnd.category = self.add_category.clone();
-                            last_wnd.save_dir = self.add_save_dir.clone();
+                        if let Some(ref name) = suggested_name {
+                            let wnd_cur = last_wnd.filename.trim().to_ascii_lowercase();
+                            if wnd_cur.is_empty()
+                                || wnd_cur == "download"
+                                || wnd_cur == "download.bin"
+                                || !last_wnd.filename.contains('.')
+                            {
+                                last_wnd.filename = name.clone();
+                                last_wnd.category = self.add_category.clone();
+                                last_wnd.save_dir = self.add_save_dir.clone();
+                            }
                         }
                     }
                     clear_probe = true;
@@ -2282,7 +2710,14 @@ impl eframe::App for CosmoDownloaderApp {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
                 QueueEvent::TaskCompleted(id) => {
+                    self.active_progress.remove(&id);
+                    self.ema_speeds.remove(&id);
                     self.refresh_downloads();
+                    if let Some(rec) = self.downloads.iter().find(|d| d.id == id) {
+                        if !self.selected_category.matches(&rec.category) {
+                            self.selected_category = CategoryFilter::All;
+                        }
+                    }
                     let completed_url = self.downloads.iter().find(|d| d.id == id).map(|d| d.url.clone());
                     if let Some(ref u) = completed_url {
                         self.clear_dedupe_keys_for_url(u);
@@ -2299,28 +2734,66 @@ impl eframe::App for CosmoDownloaderApp {
                             &format!("{} finished downloading.", fname),
                         );
                     }
+                    let completed_rec = self.downloads.iter().find(|d| d.id == id).cloned();
+                    let record_elapsed = completed_rec.as_ref().and_then(|rec| {
+                        let t0 = chrono::DateTime::parse_from_rfc3339(&rec.created_at).ok()?;
+                        let t1 = chrono::DateTime::parse_from_rfc3339(&rec.updated_at).ok()?;
+                        let diff_ms = (t1 - t0).num_milliseconds();
+                        if diff_ms > 0 {
+                            Some(Duration::from_millis(diff_ms as u64))
+                        } else {
+                            None
+                        }
+                    });
                     let mut matched = false;
-                    for wnd in &mut self.download_windows {
-                        if wnd.task_id == id || (wnd.task_id.is_empty() && (wnd.stage == DownloadWindowStage::Downloading || wnd.stage == DownloadWindowStage::Paused)) {
+                    let mut matched_idx = None;
+                    for (idx, wnd) in self.download_windows.iter_mut().enumerate() {
+                        if wnd.task_id == id
+                            || (wnd.task_id.is_empty()
+                                && matches!(
+                                    wnd.stage,
+                                    DownloadWindowStage::Connecting
+                                        | DownloadWindowStage::Downloading
+                                        | DownloadWindowStage::Paused
+                                        | DownloadWindowStage::Processing
+                                ))
+                        {
                             matched = true;
+                            matched_idx = Some(idx);
                             wnd.task_id = id.clone();
+                            wnd.mark_download_completed(Instant::now());
+                            if wnd.completed_elapsed.is_none() {
+                                wnd.completed_elapsed = record_elapsed;
+                            }
+                            if let Some(ref rec) = completed_rec {
+                                if rec.total_size.is_some() {
+                                    wnd.total_bytes = rec.total_size;
+                                }
+                                if !rec.filename.is_empty() {
+                                    wnd.filename = rec.filename.clone();
+                                }
+                                if !rec.target_path.is_empty() {
+                                    wnd.target_path = rec.target_path.clone();
+                                }
+                            }
+                            if wnd.total_bytes.is_none() && !wnd.target_path.is_empty() {
+                                if let Ok(meta) = std::fs::metadata(&wnd.target_path) {
+                                    if meta.len() > 0 {
+                                        wnd.total_bytes = Some(meta.len());
+                                    }
+                                }
+                            }
                             wnd.stage = DownloadWindowStage::Complete;
+                            wnd.max_progress_ratio = 1.0;
+                            wnd.disp_ratio = Some(1.0);
                             if let Some(tot) = wnd.total_bytes {
                                 wnd.downloaded_bytes = tot;
                                 wnd.disp_downloaded = tot;
+                                wnd.disp_total = Some(tot);
                             }
                             platform::set_taskbar_progress(platform::TBPF_NOPROGRESS, 0, 0);
                             if !self.setting_dont_show_complete_dialog {
                                 wnd.is_open = true;
-                                let vp_id = egui::ViewportId::from_hash_of(format!("dl_window_{}", wnd.dialog_id));
-                                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Visible(true));
-                                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Minimized(false));
-                                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
-                                if self.is_popup_mode {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                                }
                             } else {
                                 wnd.is_open = false;
                                 let vp_id = egui::ViewportId::from_hash_of(format!("dl_window_{}", wnd.dialog_id));
@@ -2329,29 +2802,95 @@ impl eframe::App for CosmoDownloaderApp {
                             break;
                         }
                     }
-                    if !matched && !self.setting_dont_show_complete_dialog && self.is_popup_mode {
-                        if let Some(rec) = self.downloads.iter().find(|d| d.id == id).cloned() {
+                    if let Some(idx) = matched_idx {
+                        if !self.setting_dont_show_complete_dialog {
+                            let did = self.download_windows[idx].dialog_id.clone();
+                            if self.is_popup_mode && idx == 0 {
+                                self.apply_root_popup_viewport_chrome(ctx);
+                                platform::show_root_popup_window();
+                            } else if !self.is_main_window_open.load(Ordering::Relaxed) && idx == 0 {
+                                self.is_popup_mode = true;
+                                self.apply_root_popup_viewport_chrome(ctx);
+                                platform::show_root_popup_window();
+                            } else {
+                                let vp_id = egui::ViewportId::from_hash_of(format!("dl_window_{}", did));
+                                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Minimized(false));
+                                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
+                            }
+                        } else if self.is_popup_mode {
+                            let target_did = self.download_windows[idx].dialog_id.clone();
+                            self.download_windows.retain(|w| w.dialog_id != target_did);
+                            if self.download_windows.is_empty() {
+                                let has_active = self.downloads.iter().any(|d| d.status == "downloading" || d.status == "queued")
+                                    || !self.active_progress.is_empty()
+                                    || !self.file_schedules.is_empty();
+                                if has_active || (self.setting_minimize_to_tray && self.has_tray_icon) {
+                                    self.hide_root_window_to_tray(ctx);
+                                } else {
+                                    self.perform_graceful_shutdown();
+                                }
+                            }
+                        }
+                    }
+                    if !matched && !self.setting_dont_show_complete_dialog && (!self.is_main_window_open.load(Ordering::Relaxed) || self.is_popup_mode) {
+                        if let Some(rec) = completed_rec {
                             let mut wnd = DownloadWindowState::new(rec.url, rec.filename, rec.category, rec.target_path.clone());
+                            wnd.probe_rx = None;
+                            wnd.info_status = crate::dialogs::download_window::InfoLookupStatus::Success;
                             wnd.task_id = id.clone();
                             wnd.target_path = rec.target_path;
                             wnd.downloaded_bytes = rec.downloaded_bytes;
                             wnd.total_bytes = rec.total_size;
                             wnd.disp_downloaded = rec.downloaded_bytes;
                             wnd.disp_total = rec.total_size;
+                            wnd.completed_elapsed = record_elapsed;
                             wnd.stage = DownloadWindowStage::Complete;
                             wnd.is_open = true;
+                            let was_empty = self.download_windows.is_empty();
                             self.download_windows.push(wnd);
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            self.is_popup_mode = true;
+                            if was_empty {
+                                self.apply_root_popup_viewport_chrome(ctx);
+                                platform::show_root_popup_window();
+                            }
                         }
                     }
                 }
-                QueueEvent::TaskAdded(_) => {
+                QueueEvent::TaskAdded(id) => {
                     self.refresh_downloads();
+                    if let Some(rec) = self.downloads.iter().find(|d| d.id == id) {
+                        if !self.selected_category.matches(&rec.category) {
+                            self.selected_category = CategoryFilter::All;
+                        }
+                        if self.selected_status != nav_rail::StatusFilter::All {
+                            self.selected_status = nav_rail::StatusFilter::All;
+                        }
+                    }
                 }
                 QueueEvent::TaskFailed { id, error } => {
+                    let prev_prog = self.active_progress.remove(&id);
+                    self.ema_speeds.remove(&id);
+                    let was_known = self.downloads.iter().any(|d| d.id == id);
                     self.refresh_downloads();
+                    if let Some(ref lp) = prev_prog {
+                        if let Some(rec) = self.downloads.iter_mut().find(|d| d.id == id) {
+                            rec.downloaded_bytes = rec.downloaded_bytes.max(lp.downloaded_bytes);
+                            if rec.total_size.is_none() {
+                                rec.total_size = lp.total_bytes;
+                            }
+                        }
+                    }
+                    if !was_known {
+                        if let Some(rec) = self.downloads.iter().find(|d| d.id == id) {
+                            if !self.selected_category.matches(&rec.category) {
+                                self.selected_category = CategoryFilter::All;
+                            }
+                            if self.selected_status != nav_rail::StatusFilter::All {
+                                self.selected_status = nav_rail::StatusFilter::All;
+                            }
+                        }
+                    }
                     let failed_url = self.downloads.iter().find(|d| d.id == id).map(|d| d.url.clone());
                     if let Some(ref u) = failed_url {
                         self.clear_dedupe_keys_for_url(u);
@@ -2368,64 +2907,277 @@ impl eframe::App for CosmoDownloaderApp {
                             &format!("{}: {}", fname, error),
                         );
                     }
-                    for wnd in &mut self.download_windows {
-                        if wnd.task_id == id || (wnd.task_id.is_empty() && wnd.stage == DownloadWindowStage::Downloading) {
+                    let mut failed_idx = None;
+                    for (idx, wnd) in self.download_windows.iter_mut().enumerate() {
+                        if wnd.task_id == id
+                            || (wnd.task_id.is_empty()
+                                && matches!(
+                                    wnd.stage,
+                                    DownloadWindowStage::Connecting
+                                        | DownloadWindowStage::Downloading
+                                        | DownloadWindowStage::Processing
+                                ))
+                        {
                             wnd.task_id = id.clone();
                             wnd.stage = DownloadWindowStage::Failed { reason: error.clone() };
                             wnd.is_open = true;
-                            platform::set_taskbar_progress(platform::TBPF_ERROR, wnd.disp_downloaded, wnd.disp_total.unwrap_or(0));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            let (tb_flags, tb_done, tb_tot) =
+                                crate::dialogs::download_window::compute_taskbar_progress_args(
+                                    &wnd.stage,
+                                    wnd.disp_ratio,
+                                );
+                            platform::set_taskbar_progress(tb_flags, tb_done, tb_tot);
+                            failed_idx = Some(idx);
                             break;
                         }
                     }
+                    if let Some(idx) = failed_idx {
+                        let did = self.download_windows[idx].dialog_id.clone();
+                        if self.is_popup_mode && idx == 0 {
+                            self.apply_root_popup_viewport_chrome(ctx);
+                            platform::show_root_popup_window();
+                        } else if !self.is_main_window_open.load(Ordering::Relaxed) && idx == 0 {
+                            self.is_popup_mode = true;
+                            self.apply_root_popup_viewport_chrome(ctx);
+                            platform::show_root_popup_window();
+                        } else {
+                            let vp_id = egui::ViewportId::from_hash_of(format!("dl_window_{}", did));
+                            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Visible(true));
+                            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Minimized(false));
+                            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
+                        }
+                    }
+                }
+                QueueEvent::ScheduleUpdated { id: _ } => {
+                    self.refresh_file_schedules();
                 }
                 QueueEvent::StatusChanged { id, status } => {
-                    if status == "completed" || status == "paused" || status == "failed" {
-                        self.active_progress.remove(&id);
+                    let prev_prog = if status == "completed" || status == "paused" || status == "failed" || status == "deleted" {
                         self.ema_speeds.remove(&id);
+                        self.active_progress.remove(&id)
+                    } else {
+                        None
+                    };
+                    let was_known = self.downloads.iter().any(|d| d.id == id);
+                    self.refresh_downloads();
+                    if let Some(ref lp) = prev_prog {
+                        if let Some(rec) = self.downloads.iter_mut().find(|d| d.id == id) {
+                            rec.downloaded_bytes = rec.downloaded_bytes.max(lp.downloaded_bytes);
+                            if rec.total_size.is_none() {
+                                rec.total_size = lp.total_bytes;
+                            }
+                        }
                     }
+                    let status_rec = self.downloads.iter().find(|d| d.id == id).cloned();
                     for wnd in &mut self.download_windows {
                         if wnd.task_id == id {
-                            if status == "paused" && wnd.stage == DownloadWindowStage::Downloading {
+                            if status == "paused"
+                                && matches!(
+                                    wnd.stage,
+                                    DownloadWindowStage::Connecting
+                                        | DownloadWindowStage::Downloading
+                                        | DownloadWindowStage::Processing
+                                )
+                            {
                                 wnd.stage = DownloadWindowStage::Paused;
-                                platform::set_taskbar_progress(platform::TBPF_PAUSED, wnd.disp_downloaded, wnd.disp_total.unwrap_or(0));
-                            } else if (status == "downloading" || status == "resumed") && wnd.stage == DownloadWindowStage::Paused {
-                                wnd.stage = DownloadWindowStage::Downloading;
-                                platform::set_taskbar_progress(platform::TBPF_NORMAL, wnd.disp_downloaded, wnd.disp_total.unwrap_or(0));
+                                wnd.disp_downloaded = wnd.downloaded_bytes;
+                                wnd.disp_total = wnd.total_bytes;
+                                let (tb_flags, tb_done, tb_tot) =
+                                    crate::dialogs::download_window::compute_taskbar_progress_args(
+                                        &wnd.stage,
+                                        wnd.disp_ratio,
+                                    );
+                                platform::set_taskbar_progress(tb_flags, tb_done, tb_tot);
+                            } else if (status == "downloading" || status == "resumed" || status == "queued")
+                                && wnd.stage == DownloadWindowStage::Paused
+                            {
+                                wnd.stage = if wnd.downloaded_bytes > 0 {
+                                    DownloadWindowStage::Downloading
+                                } else {
+                                    DownloadWindowStage::Connecting
+                                };
+                                let (tb_flags, tb_done, tb_tot) =
+                                    crate::dialogs::download_window::compute_taskbar_progress_args(
+                                        &wnd.stage,
+                                        wnd.disp_ratio,
+                                    );
+                                platform::set_taskbar_progress(tb_flags, tb_done, tb_tot);
                             } else if status == "completed" {
+                                wnd.mark_download_completed(Instant::now());
+                                if let Some(ref rec) = status_rec {
+                                    if wnd.completed_elapsed.is_none() {
+                                        if let (Ok(t0), Ok(t1)) = (
+                                            chrono::DateTime::parse_from_rfc3339(&rec.created_at),
+                                            chrono::DateTime::parse_from_rfc3339(&rec.updated_at),
+                                        ) {
+                                            let diff_ms = (t1 - t0).num_milliseconds();
+                                            if diff_ms > 0 {
+                                                wnd.completed_elapsed = Some(Duration::from_millis(diff_ms as u64));
+                                            }
+                                        }
+                                    }
+                                    if rec.total_size.is_some() {
+                                        wnd.total_bytes = rec.total_size;
+                                    }
+                                    if !rec.target_path.is_empty() {
+                                        wnd.target_path = rec.target_path.clone();
+                                    }
+                                }
+                                if wnd.total_bytes.is_none() && !wnd.target_path.is_empty() {
+                                    if let Ok(meta) = std::fs::metadata(&wnd.target_path) {
+                                        if meta.len() > 0 {
+                                            wnd.total_bytes = Some(meta.len());
+                                        }
+                                    }
+                                }
+                                wnd.max_progress_ratio = 1.0;
+                                wnd.disp_ratio = Some(1.0);
+                                if let Some(tot) = wnd.total_bytes {
+                                    wnd.downloaded_bytes = tot;
+                                    wnd.disp_downloaded = tot;
+                                    wnd.disp_total = Some(tot);
+                                }
                                 wnd.stage = DownloadWindowStage::Complete;
                                 wnd.is_open = true;
                                 platform::set_taskbar_progress(platform::TBPF_NOPROGRESS, 0, 0);
                             }
                         }
                     }
-                    self.refresh_downloads();
+                    if !was_known {
+                        if let Some(ref rec) = status_rec {
+                            if !self.selected_category.matches(&rec.category) {
+                                self.selected_category = CategoryFilter::All;
+                            }
+                            if self.selected_status != nav_rail::StatusFilter::All {
+                                self.selected_status = nav_rail::StatusFilter::All;
+                            }
+                        }
+                    }
                 }
-                QueueEvent::Progress { id, progress } => {
-                    let current_speed = progress.speed_bps;
-                    let smoothed = if let Some(&prev) = self.ema_speeds.get(&id) {
+                QueueEvent::Progress { id, mut progress } => {
+                    let current_speed = if progress.stalled { 0.0 } else { progress.speed_bps };
+                    let smoothed = if progress.stalled {
+                        0.0
+                    } else if let Some(&prev) = self.ema_speeds.get(&id) {
                         0.3 * current_speed + 0.7 * prev
                     } else {
                         current_speed
                     };
                     self.ema_speeds.insert(id.clone(), smoothed);
-                    self.active_progress.insert(id.clone(), progress.clone());
 
+                    // Enforce monotonic progress in active_progress across stream switches & resumes
+                    let rec_floor = self
+                        .downloads
+                        .iter()
+                        .find(|d| d.id == id)
+                        .map(|d| (d.downloaded_bytes, d.total_size))
+                        .unwrap_or((0, None));
+                    let prev_done = self
+                        .active_progress
+                        .get(&id)
+                        .map(|p| p.downloaded_bytes)
+                        .unwrap_or(0)
+                        .max(rec_floor.0);
+                    let prev_ratio = self
+                        .active_progress
+                        .get(&id)
+                        .and_then(|p| p.progress_ratio)
+                        .unwrap_or_else(|| {
+                            rec_floor
+                                .1
+                                .filter(|&t| t > 0)
+                                .map(|t| (rec_floor.0 as f64 / t as f64).clamp(0.0, 0.99))
+                                .unwrap_or(0.0)
+                        });
+                    progress.downloaded_bytes = progress.downloaded_bytes.max(prev_done);
+                    if progress.total_bytes.is_none() && rec_floor.1.is_some() {
+                        progress.total_bytes = rec_floor.1;
+                    }
+                    if let Some(tot) = progress.total_bytes.filter(|&t| t > 0) {
+                        let raw_r = progress
+                            .progress_ratio
+                            .unwrap_or_else(|| (progress.downloaded_bytes as f64 / tot as f64).clamp(0.0, 0.99))
+                            .clamp(0.0, 0.99);
+                        progress.progress_ratio = Some(prev_ratio.max(raw_r).clamp(0.0, 0.99));
+                    }
+
+                    let mut window_matched = false;
                     for wnd in &mut self.download_windows {
-                        if wnd.task_id == id || (wnd.task_id.is_empty() && wnd.stage == DownloadWindowStage::Downloading) {
+                        if wnd.task_id == id
+                            || (wnd.task_id.is_empty()
+                                && matches!(
+                                    wnd.stage,
+                                    DownloadWindowStage::Connecting
+                                        | DownloadWindowStage::Downloading
+                                        | DownloadWindowStage::Processing
+                                ))
+                        {
                             if wnd.task_id.is_empty() {
                                 wnd.task_id = id.clone();
                             }
-                            wnd.update_progress(progress.downloaded_bytes, progress.total_bytes, std::time::Instant::now());
-                            let flags = if wnd.stage == DownloadWindowStage::Paused {
-                                platform::TBPF_PAUSED
-                            } else {
-                                platform::TBPF_NORMAL
-                            };
-                            platform::set_taskbar_progress(flags, wnd.disp_downloaded, wnd.disp_total.unwrap_or(0));
+                            wnd.update_from_progress(&progress, std::time::Instant::now());
+                            // Synchronize active_progress with window's throttled/monotonic ratio so
+                            // window, main list, and taskbar never diverge.
+                            if let Some(wr) = wnd.disp_ratio {
+                                progress.progress_ratio = Some(wr);
+                            }
+                            progress.downloaded_bytes = wnd.disp_downloaded;
+                            if wnd.disp_total.is_some() {
+                                progress.total_bytes = wnd.disp_total;
+                            }
+                            let (tb_flags, tb_done, tb_tot) =
+                                crate::dialogs::download_window::compute_taskbar_progress_args(
+                                    &wnd.stage,
+                                    wnd.disp_ratio,
+                                );
+                            platform::set_taskbar_progress(tb_flags, tb_done, tb_tot);
+                            window_matched = true;
                             break;
                         }
+                    }
+                    if !window_matched {
+                        let stage_equiv = match progress.status {
+                            rustget_core::DownloadStatus::Processing
+                            | rustget_core::DownloadStatus::Verifying => {
+                                DownloadWindowStage::Processing
+                            }
+                            rustget_core::DownloadStatus::Probing
+                            | rustget_core::DownloadStatus::Allocating
+                                if progress.downloaded_bytes == 0 =>
+                            {
+                                DownloadWindowStage::Connecting
+                            }
+                            _ => DownloadWindowStage::Downloading,
+                        };
+                        let (tb_flags, tb_done, tb_tot) =
+                            crate::dialogs::download_window::compute_taskbar_progress_args(
+                                &stage_equiv,
+                                progress.progress_ratio,
+                            );
+                        platform::set_taskbar_progress(tb_flags, tb_done, tb_tot);
+                    }
+                    self.active_progress.insert(id.clone(), progress);
+                }
+                QueueEvent::QueueFinished { action } => {
+                    platform::log_daemon(&format!("Queue finished! Executing post-queue action: {}", action));
+                    if action == "exit" {
+                        self.perform_graceful_shutdown();
+                    } else if action == "shutdown" {
+                        if self.setting_notifications_enabled {
+                            platform::show_desktop_notification(
+                                "Cosmo Downloader",
+                                "All queued downloads finished. Shutting down in 30 seconds...",
+                            );
+                        }
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            let _ = std::process::Command::new("shutdown")
+                                .args(["/s", "/t", "30", "/c", "Cosmo Downloader queue finished"])
+                                .creation_flags(platform::windows::CREATE_NO_WINDOW)
+                                .spawn();
+                        }
+                        self.perform_graceful_shutdown();
                     }
                 }
             }
@@ -2443,6 +3195,7 @@ impl eframe::App for CosmoDownloaderApp {
             let dialog_req = DownloadDialogRequest {
                 url: req.url,
                 filename: req.filename,
+                title: req.title,
                 cookies: req.cookies,
                 referer: req.referer,
                 user_agent: req.user_agent,
@@ -2547,7 +3300,20 @@ impl eframe::App for CosmoDownloaderApp {
             }
 
             if self.download_windows.is_empty() {
-                return;
+                self.check_pending_dialog_queue(ctx);
+                if self.download_windows.is_empty() {
+                    if self.screenshot_path.is_none() {
+                        let has_active_downloads = self.downloads.iter().any(|d| d.status == "downloading" || d.status == "queued")
+                            || !self.active_progress.is_empty()
+                            || !self.file_schedules.is_empty();
+                        if has_active_downloads || (self.setting_minimize_to_tray && self.has_tray_icon) {
+                            self.hide_root_window_to_tray(ctx);
+                        } else {
+                            self.perform_graceful_shutdown();
+                        }
+                    }
+                    return;
+                }
             }
 
             let mut outcomes: Vec<(String, DownloadWindowOutcome)> = Vec::new();
@@ -2649,11 +3415,36 @@ impl eframe::App for CosmoDownloaderApp {
             return;
         }
 
+        // Hard invariant: never render the Full Dashboard View when the main window is hidden in tray!
+        // If any download popup is open while the main dashboard is closed, transition cleanly into
+        // popup mode; otherwise ensure the root window stays hidden offscreen and return immediately.
+        if !self.is_main_window_open.load(Ordering::Relaxed) && self.screenshot_path.is_none() {
+            if self.download_windows.iter().any(|w| w.is_open) {
+                self.download_windows.retain(|w| w.is_open);
+                if let Some(first) = self.download_windows.first_mut() {
+                    let child_vp_id = egui::ViewportId::from_hash_of(format!("dl_window_{}", first.dialog_id));
+                    ctx.send_viewport_cmd_to(child_vp_id, egui::ViewportCommand::Close);
+                    first.has_painted = false;
+                }
+                self.is_popup_mode = true;
+                self.apply_root_popup_viewport_chrome(ctx);
+                platform::show_root_popup_window();
+                ctx.request_repaint();
+            } else {
+                platform::ensure_hidden_in_tray();
+            }
+            return;
+        }
+
         // ====================================================================
         // Full Dashboard View (Matches User's HTML UI)
         // ====================================================================
         let any_dialog_open = self.download_windows.iter().any(|w| w.is_open && w.stage == DownloadWindowStage::Info);
-        if !self.show_add_dialog && !self.show_settings_dialog && !any_dialog_open {
+        if !self.show_add_dialog
+            && !self.show_settings_dialog
+            && self.schedule_dialog_state.is_none()
+            && !any_dialog_open
+        {
             self.handle_borderless_resize(ctx);
         }
 
@@ -2667,7 +3458,8 @@ impl eframe::App for CosmoDownloaderApp {
             .iter()
             .filter(|d| match self.selected_status {
                 nav_rail::StatusFilter::All => true,
-                nav_rail::StatusFilter::Downloading => d.status == "downloading" || d.status == "queued",
+                nav_rail::StatusFilter::Downloading => d.status == "downloading",
+                nav_rail::StatusFilter::Queued => d.status == "queued",
                 nav_rail::StatusFilter::Completed => d.status == "completed",
                 nav_rail::StatusFilter::Paused => d.status == "paused" || d.status == "failed",
             })
@@ -2684,12 +3476,15 @@ impl eframe::App for CosmoDownloaderApp {
         // Keyboard shortcuts for desktop ergonomics
         let modal_open = self.show_add_dialog
             || self.show_settings_dialog
+            || self.schedule_dialog_state.is_some()
             || self.show_about_dialog
             || !self.pending_delete_ids.is_empty()
             || self.download_windows.iter().any(|w| w.is_open && w.stage == DownloadWindowStage::Info);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if !self.pending_delete_ids.is_empty() {
                 self.pending_delete_ids.clear();
+            } else if self.schedule_dialog_state.is_some() {
+                self.schedule_dialog_state = None;
             } else if let Some(last_open_idx) = self.download_windows.iter().rposition(|w| w.is_open && w.stage == DownloadWindowStage::Info) {
                 let did = self.download_windows[last_open_idx].dialog_id.clone();
                 let outcome = DownloadWindowOutcome::Close;
@@ -2726,6 +3521,18 @@ impl eframe::App for CosmoDownloaderApp {
             }
         }
 
+        // Guard against the main dashboard getting stuck at the 560x350 popup size
+        // after transitioning out of popup mode on Windows.
+        if !self.is_popup_mode && self.is_main_window_open.load(Ordering::Relaxed) {
+            platform::ensure_main_dashboard_bounds();
+            let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            let screen = ctx.screen_rect();
+            if !is_minimized && (screen.width() < 755.0 || screen.height() < 475.0) {
+                self.restore_main_window_chrome(ctx);
+                ctx.request_repaint();
+            }
+        }
+
         let total_speed: f64 = self.active_progress.values().map(|p| p.speed_bps).sum();
 
         // 1. Top Title Bar (.title)
@@ -2744,9 +3551,7 @@ impl eframe::App for CosmoDownloaderApp {
                 if act.close {
                     if self.setting_minimize_to_tray && self.has_tray_icon {
                         platform::log_daemon("Main window title bar close clicked -> minimizing to tray");
-                        platform::hide_main_window();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                        self.is_main_window_open.store(false, Ordering::Relaxed);
+                        self.hide_root_window_to_tray(ctx);
                     } else {
                         self.perform_graceful_shutdown();
                     }
@@ -2787,6 +3592,12 @@ impl eframe::App for CosmoDownloaderApp {
                 if m_act.pause_all {
                     self.pause_all();
                 }
+                if m_act.start_queue {
+                    self.start_queue();
+                }
+                if m_act.stop_queue {
+                    self.stop_queue();
+                }
                 if m_act.select_all {
                     for id in &filtered_ids {
                         self.selected_ids.insert(id.clone());
@@ -2797,6 +3608,9 @@ impl eframe::App for CosmoDownloaderApp {
                 }
                 if let Some(cat) = m_act.set_category {
                     self.selected_category = cat;
+                    if cat == CategoryFilter::All {
+                        self.selected_status = nav_rail::StatusFilter::All;
+                    }
                 }
                 if m_act.toggle_theme {
                     self.toggle_theme(ctx);
@@ -2931,7 +3745,8 @@ impl eframe::App for CosmoDownloaderApp {
                     .iter()
                     .filter(|d| match self.selected_status {
                         nav_rail::StatusFilter::All => true,
-                        nav_rail::StatusFilter::Downloading => d.status == "downloading" || d.status == "queued",
+                        nav_rail::StatusFilter::Downloading => d.status == "downloading",
+                        nav_rail::StatusFilter::Queued => d.status == "queued",
                         nav_rail::StatusFilter::Completed => d.status == "completed",
                         nav_rail::StatusFilter::Paused => d.status == "paused" || d.status == "failed",
                     })
@@ -2991,8 +3806,11 @@ impl eframe::App for CosmoDownloaderApp {
                     ui,
                     pal_refresh,
                     &filtered_downloads,
+                    self.downloads.len(),
                     &self.active_progress,
                     &self.ema_speeds,
+                    &self.file_schedules,
+                    self.setting_schedule_use_12h,
                     &mut self.selected_ids,
                     &self.queue,
                     &mut self.sort_col,
@@ -3001,11 +3819,160 @@ impl eframe::App for CosmoDownloaderApp {
                 if tbl_action.add_download_clicked {
                     self.show_download_dialog(DownloadDialogRequest::empty(), "empty_state", Some(ctx));
                 }
+                if tbl_action.clear_filters_clicked {
+                    self.selected_status = nav_rail::StatusFilter::All;
+                    self.selected_category = CategoryFilter::All;
+                    self.search_query.clear();
+                }
                 if !tbl_action.request_delete_ids.is_empty() {
                     self.pending_delete_ids = tbl_action.request_delete_ids;
                     self.delete_also_files = false;
                 }
+                if !tbl_action.request_schedule_ids.is_empty() {
+                    self.open_schedule_dialog_for_ids(tbl_action.request_schedule_ids);
+                }
+                if !tbl_action.cancel_schedule_ids.is_empty() {
+                    let cancel_ids = if self.selected_ids.contains(&tbl_action.cancel_schedule_ids[0])
+                        && self.selected_ids.len() > 1
+                    {
+                        let mut all_ids = tbl_action.cancel_schedule_ids;
+                        for d in &self.downloads {
+                            if d.status != "completed"
+                                && self.selected_ids.contains(&d.id)
+                                && !all_ids.contains(&d.id)
+                            {
+                                all_ids.push(d.id.clone());
+                            }
+                        }
+                        all_ids
+                    } else {
+                        tbl_action.cancel_schedule_ids
+                    };
+                    for id in &cancel_ids {
+                        self.file_schedules.remove(id);
+                        self.active_progress.remove(id);
+                        self.ema_speeds.remove(id);
+                        if let Some(rec) = self.downloads.iter_mut().find(|d| &d.id == id && d.status != "completed") {
+                            rec.status = "paused".to_string();
+                        }
+                    }
+                    self.queue.request_cancel_schedule(cancel_ids);
+                }
             });
+
+        // Per-file Schedule Download Modal Dialog (over dimmed main window)
+        if self.schedule_dialog_state.is_some() {
+            let screen_rect = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("schedule_modal_backdrop_blocker"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen_rect.min)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(110));
+                });
+
+            let mut close_sched_dialog = false;
+            let mut apply_schedule: Option<(Vec<String>, rustget_core::FileScheduleParams)> = None;
+            let mut updated_use_12h: Option<bool> = None;
+
+            if let Some(sched_state) = &mut self.schedule_dialog_state {
+                let prev_12h = sched_state.time_format.is_12h();
+                let dlg_height = crate::dialogs::schedule::schedule_dialog_height(sched_state.is_valid());
+                egui::Window::new("Schedule download###schedule_modal_window")
+                    .order(egui::Order::Foreground)
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .fixed_size(Vec2::new(
+                        crate::dialogs::schedule::SCHEDULE_DIALOG_WIDTH,
+                        dlg_height,
+                    ))
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .frame(
+                        egui::Frame::none()
+                            .fill(pal_refresh.surface)
+                            .stroke(Stroke::new(1.0_f32, pal_refresh.line))
+                            .inner_margin(Margin::ZERO)
+                            .rounding(shapes::R)
+                            .shadow(egui::epaint::Shadow {
+                                offset: Vec2::new(0.0, 8.0),
+                                blur: 24.0,
+                                spread: 0.0,
+                                color: egui::Color32::from_black_alpha(120),
+                            }),
+                    )
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        match crate::dialogs::schedule::render_schedule_dialog_content(
+                            ui,
+                            pal_refresh,
+                            sched_state,
+                        ) {
+                            ScheduleDialogOutcome::Schedule(params) => {
+                                apply_schedule = Some((sched_state.target_ids.clone(), params));
+                                close_sched_dialog = true;
+                            }
+                            ScheduleDialogOutcome::Cancel => {
+                                close_sched_dialog = true;
+                            }
+                            ScheduleDialogOutcome::None => {}
+                        }
+                    });
+                let cur_12h = sched_state.time_format.is_12h();
+                if cur_12h != prev_12h {
+                    updated_use_12h = Some(cur_12h);
+                }
+            }
+
+            if let Some(use_12h) = updated_use_12h {
+                self.setting_schedule_use_12h = use_12h;
+                let db = self.queue.db().clone();
+                let fmt_str = if use_12h { "12h" } else { "24h" };
+                tokio::spawn(async move {
+                    let _ = db.set_setting("schedule_time_format", fmt_str).await;
+                });
+            }
+
+            if let Some((target_ids, params)) = apply_schedule {
+                let now = chrono::Local::now();
+                let next_start = rustget_core::compute_next_occurrence_after(
+                    now,
+                    params.start_hour,
+                    params.start_minute,
+                )
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339();
+                for id in &target_ids {
+                    self.active_progress.remove(id);
+                    self.ema_speeds.remove(id);
+                    if let Some(rec) = self.downloads.iter_mut().find(|d| &d.id == id && d.status != "completed") {
+                        rec.status = "paused".to_string();
+                        self.file_schedules.insert(
+                            id.clone(),
+                            rustget_core::FileSchedule {
+                                download_id: id.clone(),
+                                start_hour: params.start_hour,
+                                start_minute: params.start_minute,
+                                repeat: params.repeat,
+                                stop_enabled: params.stop_enabled,
+                                stop_hour: params.stop_hour,
+                                stop_minute: params.stop_minute,
+                                on_complete_action: params.on_complete_action.clone(),
+                                next_start_at: Some(next_start.clone()),
+                                active_stop_at: None,
+                                is_active_window: false,
+                            },
+                        );
+                    }
+                }
+                self.queue.request_schedule(target_ids, params);
+            }
+
+            if close_sched_dialog {
+                self.schedule_dialog_state = None;
+            }
+        }
 
         // Confirm Delete Modal Dialog
         if !self.pending_delete_ids.is_empty() {
@@ -3078,6 +4045,8 @@ impl eframe::App for CosmoDownloaderApp {
 
             let mut close_dialog = false;
             let mut save_dialog = false;
+            let mut trigger_start_queue = false;
+            let mut trigger_stop_queue = false;
 
             if let Some(opt_state) = &mut self.options_dialog_state {
                 egui::Window::new("Options###options_modal_window")
@@ -3116,9 +4085,22 @@ impl eframe::App for CosmoDownloaderApp {
                             OptionsDialogOutcome::Cancel => {
                                 close_dialog = true;
                             }
+                            OptionsDialogOutcome::StartQueue => {
+                                trigger_start_queue = true;
+                            }
+                            OptionsDialogOutcome::StopQueue => {
+                                trigger_stop_queue = true;
+                            }
                             OptionsDialogOutcome::None => {}
                         }
                     });
+            }
+
+            if trigger_start_queue {
+                self.start_queue();
+            }
+            if trigger_stop_queue {
+                self.stop_queue();
             }
 
             if save_dialog {
@@ -3128,6 +4110,7 @@ impl eframe::App for CosmoDownloaderApp {
                     self.setting_autostart = opt_state.startup;
                     self.setting_start_minimized = opt_state.minstart;
                     self.setting_minimize_to_tray = opt_state.mintray;
+                    self.setting_max_concurrent = opt_state.max_concurrent.clamp(1, 10);
                     self.setting_default_connections = opt_state.threads;
                     self.add_connections = opt_state.threads;
                     self.setting_global_speed_kb = match opt_state.unit {
@@ -3135,8 +4118,18 @@ impl eframe::App for CosmoDownloaderApp {
                         SpeedUnit::Kbps => opt_state.speed,
                     };
                     self.setting_default_save_dir = opt_state.folder.clone();
+                    self.setting_folder_per_category = opt_state.folder_per_category;
                     self.clipboard_enabled.store(opt_state.clip, Ordering::Relaxed);
                     self.setting_clipboard_monitor = opt_state.clip;
+                    self.setting_scheduler = rustget_core::SchedulerConfig {
+                        enabled: opt_state.sched_enabled,
+                        start_hour: opt_state.sched_start_hour.min(23),
+                        start_minute: opt_state.sched_start_minute.min(59),
+                        stop_enabled: opt_state.sched_stop_enabled,
+                        stop_hour: opt_state.sched_stop_hour.min(23),
+                        stop_minute: opt_state.sched_stop_minute.min(59),
+                        on_complete_action: opt_state.sched_on_complete.clone(),
+                    };
                     self.setting_notifications_enabled = opt_state.notif;
                     self.setting_dont_show_complete_dialog = !opt_state.cwin;
                     self.setting_open_main_on_download_start = opt_state.openmain;
@@ -3154,9 +4147,11 @@ impl eframe::App for CosmoDownloaderApp {
                     let q = Arc::clone(&self.queue);
                     let db = self.queue.db().clone();
                     let max_c = self.setting_max_concurrent;
+                    let sched_cfg = self.setting_scheduler.clone();
                     let speed_bps = self.setting_global_speed_kb * 1024;
                     let conns = self.setting_default_connections;
                     let save_dir = self.setting_default_save_dir.clone();
+                    let folder_per_cat = self.setting_folder_per_category;
                     let proxy = self.setting_proxy_url.clone();
                     let clip = self.setting_clipboard_monitor;
                     let notify = self.setting_notifications_enabled;
@@ -3169,12 +4164,21 @@ impl eframe::App for CosmoDownloaderApp {
 
                     tokio::spawn(async move {
                         q.set_max_concurrent(max_c).await;
+                        q.set_scheduler_config(sched_cfg.clone()).await;
                         q.set_global_speed_limit(speed_bps).await;
                         q.set_proxy(if proxy.trim().is_empty() { None } else { Some(proxy.clone()) }).await;
                         let _ = db.set_setting("max_concurrent_downloads", &max_c.to_string()).await;
+                        let _ = db.set_setting("scheduler_enabled", if sched_cfg.enabled { "true" } else { "false" }).await;
+                        let _ = db.set_setting("scheduler_start_hour", &sched_cfg.start_hour.to_string()).await;
+                        let _ = db.set_setting("scheduler_start_minute", &sched_cfg.start_minute.to_string()).await;
+                        let _ = db.set_setting("scheduler_stop_enabled", if sched_cfg.stop_enabled { "true" } else { "false" }).await;
+                        let _ = db.set_setting("scheduler_stop_hour", &sched_cfg.stop_hour.to_string()).await;
+                        let _ = db.set_setting("scheduler_stop_minute", &sched_cfg.stop_minute.to_string()).await;
+                        let _ = db.set_setting("scheduler_on_complete", &sched_cfg.on_complete_action).await;
                         let _ = db.set_setting("global_speed_limit_bps", &speed_bps.to_string()).await;
                         let _ = db.set_setting("default_num_segments", &conns.to_string()).await;
                         let _ = db.set_setting("default_save_dir", &save_dir).await;
+                        let _ = db.set_setting("folder_per_category", if folder_per_cat { "true" } else { "false" }).await;
                         let _ = db.set_setting("proxy_url", &proxy).await;
                         let _ = db.set_setting("clipboard_monitor_enabled", if clip { "true" } else { "false" }).await;
                         let _ = db.set_setting("notifications_enabled", if notify { "true" } else { "false" }).await;

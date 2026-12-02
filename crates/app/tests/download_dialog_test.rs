@@ -704,6 +704,7 @@ async fn test_options_live_save_and_persist() {
         cwin: !dont_show_complete_dialog,
         openmain: open_main_on_download_start,
         proxy: proxy_url.clone(),
+        ..Default::default()
     };
 
     // User modifies settings live in UI:
@@ -1186,4 +1187,230 @@ fn test_requested_quality_overrides_cached_best_and_preserves_selector() {
         combine_format_selector(wnd.selected_format_id.as_deref(), wnd.selected_quality.as_deref()).as_deref(),
         Some("audio:140")
     );
+}
+
+#[test]
+fn test_suppressed_active_download_in_tray_never_leaves_mini_dashboard_open() {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use rustget_app::app::{CosmoDownloaderApp, DownloadDialogRequest};
+    use rustget_app::components::{download_table, nav_rail};
+    use rustget_core::{
+        category::CategoryFilter,
+        db::{Database, DownloadRecord},
+        queue::QueueManager,
+        SchedulerConfig,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+
+    let db = Database::open_in_memory().unwrap();
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+    let queue = Arc::new(QueueManager::new(db.clone(), 3, 0, event_tx));
+    let (window_task_tx, window_task_rx) = tokio::sync::mpsc::channel(8);
+    let (_clip_tx, clipboard_rx) = tokio::sync::mpsc::channel(8);
+    let (_bridge_tx, browser_dl_rx) = tokio::sync::mpsc::channel(8);
+    let (_show_tx, show_rx) = tokio::sync::mpsc::channel(4);
+    let (_quit_tx, quit_rx) = tokio::sync::mpsc::channel(4);
+    let (tray_tx, tray_rx) = std::sync::mpsc::channel();
+
+    let active_rec = DownloadRecord {
+        id: "active-pdf-1".to_string(),
+        url: "https://example.com/DAM20261109.pdf".to_string(),
+        filename: "DAM20261109.pdf".to_string(),
+        target_path: "/tmp/DAM20261109.pdf".to_string(),
+        part_path: "/tmp/DAM20261109.pdf.cosmo.part".to_string(),
+        category: "Documents".to_string(),
+        total_size: Some(1_048_576),
+        downloaded_bytes: 262_144,
+        status: "downloading".to_string(),
+        num_segments: 8,
+        expected_sha256: None,
+        custom_headers: None,
+        user_agent: None,
+        referer: None,
+        cookie: None,
+        max_speed_bps: 0,
+        retry_count: 0,
+        max_retries: 3,
+        error_message: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    rt.block_on(db.insert_download(&active_rec)).unwrap();
+
+    let mut app = CosmoDownloaderApp {
+        queue,
+        downloads: vec![active_rec],
+        active_progress: HashMap::new(),
+        ema_speeds: HashMap::new(),
+        selected_status: nav_rail::StatusFilter::All,
+        selected_category: CategoryFilter::All,
+        selected_ids: HashSet::new(),
+        search_query: String::new(),
+        sort_col: download_table::SortColumn::Added,
+        sort_asc: false,
+        pending_delete_ids: Vec::new(),
+        delete_also_files: false,
+        is_dark: true,
+        logo_texture: None,
+        is_popup_mode: false,
+        is_standalone_popup: false,
+        standalone_popup_file: None,
+        popup_opened_at: None,
+        show_add_dialog: false,
+        show_settings_dialog: false,
+        show_about_dialog: false,
+        completed_dialog_record: None,
+        active_popup_task_id: None,
+        active_popup_filename: String::new(),
+        active_popup_url: String::new(),
+        active_popup_target_path: String::new(),
+        pending_task_rx: None,
+        download_windows: Vec::new(),
+        window_task_tx,
+        window_task_rx,
+        recent_dialog_keys: HashMap::new(),
+        download_started_at: HashMap::new(),
+        pending_dialog_queue: VecDeque::new(),
+        extension_request_count: 0,
+        add_url: String::new(),
+        add_filename: String::new(),
+        add_category: "Other".to_string(),
+        add_save_dir: "/tmp".to_string(),
+        add_connections: 8,
+        add_speed_limit_kb: 0,
+        add_checksum: String::new(),
+        add_cookies: None,
+        add_referer: None,
+        add_user_agent: None,
+        add_file_size: None,
+        add_is_probing: false,
+        add_error_message: None,
+        add_description: String::new(),
+        add_remember_category: true,
+        show_notes_expanded: false,
+        show_advanced_add: false,
+        size_probe_rx: None,
+        category_save_dirs: HashMap::new(),
+        setting_max_concurrent: 3,
+        setting_scheduler: SchedulerConfig::default(),
+        setting_global_speed_kb: 0,
+        setting_default_connections: 8,
+        setting_default_save_dir: "/tmp".to_string(),
+        setting_folder_per_category: false,
+        setting_proxy_url: String::new(),
+        setting_clipboard_monitor: false,
+        setting_notifications_enabled: false,
+        setting_open_main_on_download_start: false,
+        setting_minimize_to_tray: true,
+        setting_show_tray_icon: true,
+        setting_autostart: false,
+        setting_start_minimized: false,
+        setting_dont_show_complete_dialog: false,
+        is_main_window_open: Arc::new(AtomicBool::new(false)),
+        options_dialog_state: None,
+        file_schedules: HashMap::new(),
+        schedule_dialog_state: None,
+        setting_schedule_use_12h: false,
+        has_tray_icon: true,
+        tray_tx,
+        tray_event_receiver: Some(tray_rx),
+        event_rx,
+        clipboard_rx,
+        clipboard_enabled: Arc::new(AtomicBool::new(false)),
+        browser_dl_rx,
+        show_rx,
+        quit_rx,
+        shutting_down: false,
+        initial_minimized_handled: true,
+        screenshot_path: None,
+        wait_probe_for_screenshot: false,
+        frame_counter: 0,
+        custom_scale: None,
+        hover_menu_name: None,
+    };
+
+    let ctx = egui::Context::default();
+
+    // 1. Duplicate request for already-downloading DAM20261109.pdf while minimized to tray:
+    // Must be suppressed cleanly WITHOUT activating popup mode or opening main dashboard.
+    app.show_download_dialog(
+        DownloadDialogRequest {
+            url: "https://example.com/DAM20261109.pdf".to_string(),
+            filename: Some("DAM20261109.pdf".to_string()),
+            ..Default::default()
+        },
+        "extension",
+        Some(&ctx),
+    );
+    assert!(app.download_windows.is_empty());
+    assert!(!app.is_popup_mode);
+    assert!(!app.is_main_window_open.load(Ordering::Relaxed));
+
+    // 2. Fresh download request while minimized to tray:
+    // Enters popup mode cleanly with 1 Download File Info dialog while main dashboard stays closed.
+    app.show_download_dialog(
+        DownloadDialogRequest {
+            url: "https://example.com/fresh_document.pdf".to_string(),
+            filename: Some("fresh_document.pdf".to_string()),
+            ..Default::default()
+        },
+        "extension",
+        Some(&ctx),
+    );
+    assert_eq!(app.download_windows.len(), 1);
+    assert_eq!(app.download_windows[0].filename, "fresh_document.pdf");
+    assert!(app.is_popup_mode);
+    assert!(!app.is_main_window_open.load(Ordering::Relaxed));
+
+    // 3. Opening the main app while the Download File Info popup is open MUST NOT close the popup:
+    // It transitions out of standalone root-popup mode so the main dashboard opens AND the popup
+    // stays open as an independent child viewport.
+    app.download_windows[0].has_painted = true;
+    let opened = app.show_main_window(rustget_app::MainWindowReason::TrayLeftClick, &ctx);
+    assert!(opened);
+    assert!(app.is_main_window_open.load(Ordering::Relaxed));
+    assert!(!app.is_popup_mode);
+    assert_eq!(app.download_windows.len(), 1);
+    assert!(app.download_windows[0].is_open, "Download File Info popup must stay open when main app opens");
+    assert!(!app.download_windows[0].has_painted, "has_painted resets so child viewport HWND gets styled");
+    assert_eq!(app.download_windows[0].filename, "fresh_document.pdf");
+}
+
+#[test]
+fn test_drain_ipc_requests_dir_processes_download_and_show_files() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "cosmo_ipc_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let req_file = temp_dir.join("req_001.json");
+    let show_file = temp_dir.join("show_002.json");
+    std::fs::write(
+        &req_file,
+        r#"{"url":"https://example.com/archive.zip","filename":"archive.zip"}"#,
+    )
+    .unwrap();
+    std::fs::write(&show_file, "{}").unwrap();
+
+    let (reqs, show_requested) = rustget_app::app::drain_ipc_requests_dir(&temp_dir);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].url, "https://example.com/archive.zip");
+    assert_eq!(reqs[0].filename.as_deref(), Some("archive.zip"));
+    assert!(show_requested);
+    assert!(!req_file.exists());
+    assert!(!show_file.exists());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

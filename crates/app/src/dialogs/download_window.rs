@@ -11,6 +11,10 @@ use crate::dialogs::add_download::{
 
 pub const DOWNLOAD_WINDOW_WIDTH: f32 = 560.0;
 pub const DOWNLOAD_WINDOW_HEIGHT: f32 = 350.0;
+pub const FILE_SUMMARY_ROW_HEIGHT: f32 = 48.0;
+pub const SUMMARY_TILE_SIZE: f32 = 36.0;
+pub const SUMMARY_TILE_TEXT_GAP: f32 = 12.0;
+pub const SECTION_GAP: f32 = 16.0;
 
 static NEXT_DIALOG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SHARED_PROBE_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
@@ -98,6 +102,10 @@ pub struct DownloadWindowState {
     // Runtime download metrics
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
+    pub max_progress_ratio: f64,
+    pub stream_phase: rustget_core::StreamPhase,
+    pub stream_step: Option<(u8, u8)>,
+    pub stalled: bool,
     pub speed_bps: f64,
     pub eta_seconds: Option<u64>,
     pub speed_samples: VecDeque<(Instant, u64)>,
@@ -106,6 +114,7 @@ pub struct DownloadWindowState {
     pub last_ui_update: Instant,
     pub disp_downloaded: u64,
     pub disp_total: Option<u64>,
+    pub disp_ratio: Option<f64>,
     pub disp_speed_bps: f64,
     pub disp_eta_seconds: Option<u64>,
 
@@ -121,6 +130,14 @@ pub struct DownloadWindowState {
     pub cookies: Option<String>,
     pub referer: Option<String>,
     pub user_agent: Option<String>,
+    pub proxy_url: Option<String>,
+    pub folder_per_category: bool,
+    pub page_title: Option<String>,
+    pub user_edited_filename: bool,
+    pub user_changed_category: bool,
+    pub download_started_at: Option<Instant>,
+    pub accumulated_elapsed: Duration,
+    pub completed_elapsed: Option<Duration>,
 }
 
 impl DownloadWindowState {
@@ -307,6 +324,10 @@ impl DownloadWindowState {
 
             downloaded_bytes: 0,
             total_bytes: cached_size,
+            max_progress_ratio: 0.0,
+            stream_phase: rustget_core::StreamPhase::Single,
+            stream_step: None,
+            stalled: false,
             speed_bps: 0.0,
             eta_seconds: None,
             speed_samples: VecDeque::new(),
@@ -314,6 +335,7 @@ impl DownloadWindowState {
             last_ui_update: now - Duration::from_millis(300),
             disp_downloaded: 0,
             disp_total: cached_size,
+            disp_ratio: cached_size.filter(|&s| s > 0).map(|_| 0.0),
             disp_speed_bps: 0.0,
             disp_eta_seconds: None,
 
@@ -328,6 +350,101 @@ impl DownloadWindowState {
             cookies: None,
             referer: None,
             user_agent: None,
+            proxy_url: None,
+            folder_per_category: false,
+            page_title: None,
+            user_edited_filename: false,
+            user_changed_category: false,
+            download_started_at: None,
+            accumulated_elapsed: Duration::ZERO,
+            completed_elapsed: None,
+        }
+    }
+
+    pub fn start_generic_probe(&mut self) {
+        if let Some(ref abort) = self.probe_abort {
+            abort.abort();
+            self.probe_abort = None;
+        }
+        self.probe_rx = None;
+        let url_trimmed = self.url.trim().to_string();
+        if url_trimmed.is_empty()
+            || (!url_trimmed.starts_with("http://") && !url_trimmed.starts_with("https://"))
+            || rustget_core::youtube::is_streaming_site(&url_trimmed)
+            || rustget_core::torrent::is_torrent_url(&url_trimmed)
+        {
+            self.is_probing = false;
+            return;
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        self.probe_rx = Some(rx);
+        self.is_probing = true;
+        self.info_status = InfoLookupStatus::ReadingInfo;
+
+        let cookies = self.cookies.clone();
+        let referer = self.referer.clone();
+        let user_agent = self.user_agent.clone();
+        let proxy_url = self.proxy_url.clone();
+
+        let run_probe = async move {
+            let parsed = match rustget_core::probe::validate_http_url(&url_trimmed) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                    return;
+                }
+            };
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Some(ref ua) = user_agent {
+                if let Ok(hv) = reqwest::header::HeaderValue::from_str(ua) {
+                    headers.insert(reqwest::header::USER_AGENT, hv);
+                }
+            }
+            if let Some(ref r) = referer {
+                if let Ok(hv) = reqwest::header::HeaderValue::from_str(r) {
+                    headers.insert(reqwest::header::REFERER, hv);
+                }
+            }
+            if let Some(ref ck) = cookies {
+                if let Ok(hv) = reqwest::header::HeaderValue::from_str(ck) {
+                    headers.insert(reqwest::header::COOKIE, hv);
+                }
+            }
+
+            let custom_client = proxy_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|p| reqwest::Proxy::all(p).ok())
+                .and_then(|proxy| {
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(4))
+                        .redirect(reqwest::redirect::Policy::limited(10))
+                        .proxy(proxy)
+                        .build()
+                        .ok()
+                });
+            let client_ref = custom_client.as_ref().unwrap_or_else(|| get_shared_probe_client());
+            match rustget_core::probe::probe_url(client_ref, &parsed, &headers).await {
+                Ok(fi) => {
+                    let _ = tx.send(Ok(fi)).await;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                }
+            }
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let task = handle.spawn(run_probe);
+            self.probe_abort = Some(task.abort_handle());
+        } else {
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    rt.block_on(run_probe);
+                }
+            });
         }
     }
 
@@ -455,9 +572,18 @@ impl DownloadWindowState {
 
         self.selected_quality = display_quality;
         self.selected_format_id = resolved_fid;
-        self.file_size = resolved_size;
-        self.total_bytes = resolved_size;
-        self.disp_total = resolved_size;
+        let planned_size = resolved_size.or_else(|| {
+            let raw = rustget_core::youtube::get_cached_raw_video_json(&self.url)?;
+            let sel = rustget_core::youtube::combine_format_selector(
+                self.selected_format_id.as_deref(),
+                self.selected_quality.as_deref(),
+            );
+            rustget_core::youtube::extract_planned_job_from_json(&raw, sel.as_deref()).total_job
+        });
+        self.file_size = planned_size;
+        self.total_bytes = planned_size;
+        self.disp_total = planned_size;
+        self.disp_ratio = planned_size.filter(|&s| s > 0).map(|_| self.max_progress_ratio);
         self.formatted_size = resolved_size_fmt;
         self.is_size_approx = resolved_approx;
     }
@@ -496,6 +622,12 @@ impl DownloadWindowState {
                                     self.formatted_size = Some(best.size_formatted.clone());
                                     self.is_size_approx = Some(best.is_approx);
                                     self.selected_format_id = Some(best.format_id.clone());
+                                    if let Some(sz) = best.size {
+                                        self.file_size = Some(sz);
+                                        self.total_bytes = Some(sz);
+                                        self.disp_total = Some(sz);
+                                        self.disp_ratio = Some(self.max_progress_ratio);
+                                    }
                                 }
                             }
                         } else if self.selected_format_id.is_none() || self.file_size.is_none() {
@@ -506,6 +638,20 @@ impl DownloadWindowState {
                                 self.formatted_size.clone(),
                                 self.is_size_approx,
                             );
+                        }
+                        if self.file_size.is_none() {
+                            if let Some(raw) = rustget_core::youtube::get_cached_raw_video_json(&self.url) {
+                                let sel = rustget_core::youtube::combine_format_selector(
+                                    self.selected_format_id.as_deref(),
+                                    self.selected_quality.as_deref(),
+                                );
+                                if let Some(sz) = rustget_core::youtube::extract_planned_job_from_json(&raw, sel.as_deref()).total_job {
+                                    self.file_size = Some(sz);
+                                    self.total_bytes = Some(sz);
+                                    self.disp_total = Some(sz);
+                                    self.disp_ratio = Some(self.max_progress_ratio);
+                                }
+                            }
                         }
                         let is_best_selected = self
                             .selected_quality
@@ -520,6 +666,7 @@ impl DownloadWindowState {
                                 self.file_size = Some(sz);
                                 self.total_bytes = Some(sz);
                                 self.disp_total = Some(sz);
+                                self.disp_ratio = Some(self.max_progress_ratio);
                             }
                         }
                         self.info_status = InfoLookupStatus::Success;
@@ -538,23 +685,58 @@ impl DownloadWindowState {
         }
         if let Some(ref mut rx) = self.probe_rx {
             if let Ok(res) = rx.try_recv() {
+                self.is_probing = false;
                 match res {
                     Ok(info) => {
                         crate::platform::log_daemon(&format!(
-                            "STEP: generic file probe finished for url='{}': suggested_filename='{}', size={:?}",
-                            self.url, info.suggested_filename, info.content_length
+                            "STEP: generic file probe finished for url='{}': suggested_filename='{}', from_cd={}, size={:?}",
+                            self.url, info.suggested_filename, info.from_content_disposition, info.content_length
                         ));
+                        self.host = extract_host(info.url.as_str());
                         let cur_name = self.filename.trim().to_ascii_lowercase();
-                        if cur_name.is_empty()
-                            || cur_name == "download"
-                            || cur_name == "download.bin"
-                            || cur_name == "watch"
-                            || cur_name == "video"
-                            || (!self.filename.contains('.') && info.suggested_filename.contains('.'))
+                        let is_script_ext = cur_name.ends_with(".php")
+                            || cur_name.ends_with(".asp")
+                            || cur_name.ends_with(".aspx")
+                            || cur_name.ends_with(".jsp")
+                            || cur_name.ends_with(".cgi")
+                            || cur_name.ends_with(".htm")
+                            || cur_name.ends_with(".html");
+                        let suggested_low = info.suggested_filename.trim().to_ascii_lowercase();
+                        let suggested_is_real = !suggested_low.is_empty()
+                            && suggested_low != "download"
+                            && suggested_low != "download.bin"
+                            && !suggested_low.ends_with(".htm")
+                            && !suggested_low.ends_with(".html");
+                        let redirected = info.url.as_str().trim_end_matches('/') != self.url.trim().trim_end_matches('/');
+
+                        if !self.user_edited_filename
+                            && (info.from_content_disposition
+                                || cur_name.is_empty()
+                                || cur_name == "download"
+                                || cur_name == "download.bin"
+                                || cur_name == "watch"
+                                || cur_name == "video"
+                                || (!self.filename.contains('.') && info.suggested_filename.contains('.'))
+                                || (is_script_ext && suggested_is_real && info.suggested_filename.contains('.'))
+                                || (redirected && suggested_is_real))
                         {
                             self.filename = info.suggested_filename;
                         }
+                        if !self.user_changed_category {
+                            let detected = rustget_core::categorize(
+                                Some(&self.filename),
+                                info.mime_type.as_deref(),
+                            );
+                            self.category = detected.name().to_string();
+                            self.save_dir = detected
+                                .default_dir_for(self.folder_per_category)
+                                .to_string_lossy()
+                                .to_string();
+                        }
                         self.file_size = info.content_length;
+                        self.total_bytes = info.content_length;
+                        self.disp_total = info.content_length;
+                        self.disp_ratio = info.content_length.filter(|&s| s > 0).map(|_| self.max_progress_ratio);
                         self.info_status = InfoLookupStatus::Success;
                     }
                     Err(err) => {
@@ -563,6 +745,9 @@ impl DownloadWindowState {
                             self.url, err
                         ));
                         self.file_size = None;
+                        self.total_bytes = None;
+                        self.disp_total = None;
+                        self.disp_ratio = None;
                         self.info_status = InfoLookupStatus::Success;
                     }
                 }
@@ -574,10 +759,25 @@ impl DownloadWindowState {
     }
 
     pub fn retry_info_lookup(&mut self) {
-        if rustget_core::youtube::is_streaming_site(&self.url) && !self.url.trim().is_empty() {
-            if let Some(ref abort) = self.info_abort {
-                abort.abort();
-            }
+        if let Some(ref abort) = self.info_abort {
+            abort.abort();
+            self.info_abort = None;
+        }
+        self.info_rx = None;
+        if let Some(ref abort) = self.probe_abort {
+            abort.abort();
+            self.probe_abort = None;
+        }
+        self.probe_rx = None;
+
+        if self.url.trim().is_empty() {
+            self.is_probing = false;
+            self.file_size = None;
+            self.info_status = InfoLookupStatus::Success;
+            return;
+        }
+
+        if rustget_core::youtube::is_streaming_site(&self.url) {
             crate::platform::log_daemon(&format!(
                 "STEP: video info lookup retried for url='{}' on dialog_id='{}'",
                 self.url, self.dialog_id
@@ -603,6 +803,9 @@ impl DownloadWindowState {
                     }
                 });
             }
+        } else if self.url.trim().starts_with("http://") || self.url.trim().starts_with("https://") {
+            self.file_size = None;
+            self.start_generic_probe();
         }
     }
 
@@ -627,33 +830,183 @@ impl DownloadWindowState {
         }
     }
 
+    pub fn mark_download_started(&mut self, now: Instant) {
+        self.download_started_at = Some(now);
+        self.accumulated_elapsed = Duration::ZERO;
+        self.completed_elapsed = None;
+    }
+
+    pub fn mark_download_paused(&mut self, now: Instant) {
+        if let Some(t0) = self.download_started_at.take() {
+            self.accumulated_elapsed += now.saturating_duration_since(t0);
+        }
+    }
+
+    pub fn mark_download_resumed(&mut self, now: Instant) {
+        if self.download_started_at.is_none() {
+            self.download_started_at = Some(now);
+        }
+    }
+
+    pub fn mark_download_completed(&mut self, now: Instant) {
+        let extra = self
+            .download_started_at
+            .take()
+            .map(|t0| now.saturating_duration_since(t0))
+            .unwrap_or(Duration::ZERO);
+        let total = self.accumulated_elapsed + extra;
+        if self.completed_elapsed.is_none() && total > Duration::ZERO {
+            self.completed_elapsed = Some(total);
+        }
+    }
+
+    pub fn seed_resume_state(&mut self, done_bytes: u64, total_bytes: Option<u64>) {
+        self.downloaded_bytes = self.downloaded_bytes.max(done_bytes);
+        if let Some(tot) = total_bytes {
+            let eff_tot = tot.max(self.downloaded_bytes);
+            self.total_bytes = Some(eff_tot);
+            if self.file_size.is_none() {
+                self.file_size = Some(eff_tot);
+            }
+        }
+        self.disp_downloaded = self.downloaded_bytes;
+        self.disp_total = self.total_bytes;
+        if let Some(tot) = self.total_bytes.filter(|&t| t > 0) {
+            let r = (self.downloaded_bytes as f64 / tot as f64).clamp(0.0, 0.99);
+            self.max_progress_ratio = self.max_progress_ratio.max(r).clamp(0.0, 0.99);
+            self.disp_ratio = Some(self.max_progress_ratio);
+        } else {
+            self.disp_ratio = None;
+        }
+    }
+
     pub fn update_progress(&mut self, downloaded: u64, total: Option<u64>, now: Instant) {
-        self.downloaded_bytes = downloaded;
-        if total.is_some() {
-            self.total_bytes = total;
+        let prog = rustget_core::DownloadProgress::new_single(
+            rustget_core::DownloadStatus::Downloading,
+            total,
+            downloaded,
+            0.0,
+            None,
+            Vec::new(),
+            std::path::PathBuf::from(&self.target_path),
+        );
+        self.update_from_progress(&prog, now);
+    }
+
+    pub fn update_from_progress(&mut self, prog: &rustget_core::DownloadProgress, now: Instant) {
+        if self.download_started_at.is_none()
+            && matches!(
+                self.stage,
+                DownloadWindowStage::Connecting
+                    | DownloadWindowStage::Downloading
+                    | DownloadWindowStage::Processing
+            )
+        {
+            self.download_started_at = Some(now);
         }
 
-        // Add to speed samples
-        self.speed_samples.push_back((now, downloaded));
+        let prev_stage = self.stage.clone();
+        let prev_phase = self.stream_phase;
+        let prev_step = self.stream_step;
+        let prev_stalled = self.stalled;
+
+        // Monotonically non-decreasing done_job bytes across stream switches and resumes
+        let monotonic_done = self.downloaded_bytes.max(prog.downloaded_bytes);
+        self.downloaded_bytes = monotonic_done;
+
+        if let Some(tot) = prog.total_bytes {
+            self.total_bytes = Some(tot.max(monotonic_done));
+        } else if matches!(prog.status, rustget_core::DownloadStatus::Downloading)
+            && self.file_size.is_none()
+            && prog.progress_ratio.is_none()
+        {
+            self.total_bytes = None;
+        }
+
+        let computed_ratio = if prog.status == rustget_core::DownloadStatus::Completed {
+            self.max_progress_ratio = 1.0;
+            Some(1.0)
+        } else if let Some(tot) = self.total_bytes.filter(|&t| t > 0) {
+            let raw = prog
+                .progress_ratio
+                .unwrap_or_else(|| (monotonic_done as f64 / tot as f64).clamp(0.0, 0.99))
+                .clamp(0.0, 0.99);
+            self.max_progress_ratio = self.max_progress_ratio.max(raw).clamp(0.0, 0.99);
+            Some(self.max_progress_ratio)
+        } else {
+            None
+        };
+
+        self.stream_phase = prog.stream_phase;
+        self.stream_step = prog.stream_step;
+        self.stalled = prog.stalled;
+
+        if !matches!(
+            self.stage,
+            DownloadWindowStage::Info
+                | DownloadWindowStage::Paused
+                | DownloadWindowStage::Complete
+                | DownloadWindowStage::Failed { .. }
+        ) {
+            match prog.status {
+                rustget_core::DownloadStatus::Processing
+                | rustget_core::DownloadStatus::Verifying => {
+                    self.stage = DownloadWindowStage::Processing;
+                }
+                rustget_core::DownloadStatus::Probing
+                | rustget_core::DownloadStatus::Allocating
+                    if monotonic_done == 0 =>
+                {
+                    self.stage = DownloadWindowStage::Connecting;
+                }
+                rustget_core::DownloadStatus::Downloading
+                | rustget_core::DownloadStatus::Probing
+                | rustget_core::DownloadStatus::Allocating
+                    if monotonic_done > 0 =>
+                {
+                    self.stage = DownloadWindowStage::Downloading;
+                }
+                _ => {}
+            }
+        }
+
+        // Add to speed samples (using overall done_job bytes)
+        self.speed_samples.push_back((now, monotonic_done));
         let three_sec_ago = now.checked_sub(Duration::from_secs(3)).unwrap_or(now);
-        while self.speed_samples.len() > 1 && self.speed_samples.front().map(|(t, _)| *t < three_sec_ago).unwrap_or(false) {
+        while self.speed_samples.len() > 1
+            && self
+                .speed_samples
+                .front()
+                .map(|(t, _)| *t < three_sec_ago)
+                .unwrap_or(false)
+        {
             self.speed_samples.pop_front();
         }
 
         // Moving average speed over the last 3 seconds
-        if let (Some((first_t, first_b)), Some((last_t, last_b))) = (self.speed_samples.front(), self.speed_samples.back()) {
+        if self.stalled {
+            self.speed_bps = 0.0;
+        } else if let (Some((first_t, first_b)), Some((last_t, last_b))) =
+            (self.speed_samples.front(), self.speed_samples.back())
+        {
             let dt = (*last_t - *first_t).as_secs_f64();
             if dt > 0.05 && *last_b >= *first_b {
                 self.speed_bps = (*last_b - *first_b) as f64 / dt;
+            } else if prog.speed_bps > 0.0 {
+                self.speed_bps = prog.speed_bps;
             }
+        } else if prog.speed_bps > 0.0 {
+            self.speed_bps = prog.speed_bps;
         }
 
-        // Time left = remaining size / average speed
-        if let Some(tot) = self.total_bytes {
-            if tot > downloaded && self.speed_bps > 10.0 {
-                let remaining = tot - downloaded;
+        // Time left = (total_job - done_job) / average speed
+        if self.stalled {
+            self.eta_seconds = None;
+        } else if let Some(tot) = self.total_bytes {
+            if tot > monotonic_done && self.speed_bps > 10.0 {
+                let remaining = tot - monotonic_done;
                 self.eta_seconds = Some((remaining as f64 / self.speed_bps).ceil() as u64);
-            } else if tot <= downloaded {
+            } else if tot <= monotonic_done {
                 self.eta_seconds = Some(0);
             } else {
                 self.eta_seconds = None;
@@ -662,13 +1015,20 @@ impl DownloadWindowState {
             self.eta_seconds = None;
         }
 
-        // Throttle UI update to at most 4 times per second (250ms)
-        if now.duration_since(self.last_ui_update) >= Duration::from_millis(250) {
+        let state_changed = self.stage != prev_stage
+            || self.stream_phase != prev_phase
+            || self.stream_step != prev_step
+            || self.stalled != prev_stalled;
+
+        // Throttle numeric UI updates to at most 4 times per second (250ms),
+        // while immediately reflecting phase/stage/stall transitions.
+        if state_changed || now.saturating_duration_since(self.last_ui_update) >= Duration::from_millis(250) {
             self.last_ui_update = now;
             self.disp_downloaded = self.downloaded_bytes;
             self.disp_total = self.total_bytes;
-            self.disp_speed_bps = self.speed_bps;
-            self.disp_eta_seconds = self.eta_seconds;
+            self.disp_ratio = computed_ratio;
+            self.disp_speed_bps = if self.stalled { 0.0 } else { self.speed_bps };
+            self.disp_eta_seconds = if self.stalled { None } else { self.eta_seconds };
         }
     }
 }
@@ -767,7 +1127,13 @@ pub fn format_failed_reason(raw: &str) -> String {
 }
 
 pub fn build_file_summary_meta(state: &DownloadWindowState) -> String {
-    let size_str = if let Some(tot) = state.total_bytes.or(state.file_size) {
+    let disp_cat = if state.category.eq_ignore_ascii_case("General") {
+        "Other"
+    } else {
+        state.category.as_str()
+    };
+
+    let size_str = if let Some(tot) = state.disp_total.or(state.total_bytes).or(state.file_size) {
         Some(format_size_1dec(tot))
     } else if let Some(ref fs) = state.formatted_size {
         Some(fs.clone())
@@ -776,37 +1142,135 @@ pub fn build_file_summary_meta(state: &DownloadWindowState) -> String {
     };
 
     let quality = state.selected_quality.as_deref();
+    let host_opt = url::Url::parse(state.url.trim())
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .host_str()
+                .map(|h| h.trim_start_matches("www.").to_string())
+        })
+        .filter(|h| !h.is_empty());
 
-    match (quality, size_str) {
-        (Some(q), Some(s)) => format!("{} · {} · {}", state.category, q, s),
-        (Some(q), None) => format!("{} · {}", state.category, q),
-        (None, Some(s)) => format!("{} · {}", state.category, s),
-        (None, None) => {
-            if let Ok(parsed) = url::Url::parse(state.url.trim()) {
-                let host = parsed.host_str().unwrap_or("link").trim_start_matches("www.");
-                format!("{} · {}", state.category, host)
-            } else {
-                format!("{} · File", state.category)
-            }
-        }
+    match (quality, size_str, host_opt) {
+        (Some(q), Some(s), _) => format!("{} · {} · {}", disp_cat, q, s),
+        (Some(q), None, _) => format!("{} · {}", disp_cat, q),
+        (None, Some(s), Some(h)) => format!("{} · {} · {}", disp_cat, s, h),
+        (None, Some(s), None) => format!("{} · {}", disp_cat, s),
+        (None, None, Some(h)) => format!("{} · {}", disp_cat, h),
+        (None, None, None) => format!("{} · File", disp_cat),
     }
 }
 
+/// Builds the second line of the Complete view status row:
+/// `"Finished in 12 s · 7.4 MB/s average"` from real elapsed time and bytes.
+/// Returns `None` when the elapsed time is unknown (never repeats the size).
+pub fn build_complete_status_subtitle(state: &DownloadWindowState) -> Option<String> {
+    let dur = state.completed_elapsed?;
+    let secs_f64 = dur.as_secs_f64();
+    if secs_f64 <= 0.0 {
+        return None;
+    }
+    let display_secs = secs_f64.round().max(1.0) as u64;
+    let time_str = format_time_left(display_secs);
+    let bytes = state
+        .total_bytes
+        .or(state.file_size)
+        .unwrap_or(state.downloaded_bytes);
+    if bytes > 0 {
+        let avg_bps = bytes as f64 / secs_f64;
+        Some(format!(
+            "Finished in {} · {} average",
+            time_str,
+            format_speed_1dec(avg_bps)
+        ))
+    } else {
+        Some(format!("Finished in {}", time_str))
+    }
+}
+
+/// Paints a 1- or 2-line truncated text block next to a `36x36` tile so that:
+/// - Both lines start at the exact pixel `x = (tile_rect.right() + 12.0).round()`
+/// - The combined height of the text lines is centered vertically on `tile_rect.center().y`
+/// Returns `(text_left_x, text_mid_y)`.
+pub fn paint_tile_two_line_text(
+    ui: &mut egui::Ui,
+    pal: &ThemeColors,
+    tile_rect: Rect,
+    row_right: f32,
+    line1: &str,
+    line1_size: f32,
+    line1_color: Color32,
+    line2: Option<&str>,
+) -> (f32, f32) {
+    let text_left_x = (tile_rect.right() + SUMMARY_TILE_TEXT_GAP).round();
+    let max_width = (row_right - text_left_x).max(0.0);
+
+    let galley1 = egui::WidgetText::from(
+        egui::RichText::new(line1)
+            .size(line1_size)
+            .strong()
+            .color(line1_color),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_width,
+        egui::TextStyle::Body,
+    );
+
+    if let Some(sub) = line2.filter(|s| !s.trim().is_empty()) {
+        let galley2 = egui::WidgetText::from(
+            egui::RichText::new(sub)
+                .size(12.0)
+                .color(pal.muted),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            max_width,
+            egui::TextStyle::Small,
+        );
+
+        let line_gap = 2.0_f32;
+        let h1 = galley1.size().y;
+        let h2 = galley2.size().y;
+        let total_h = h1 + line_gap + h2;
+        let y1 = (tile_rect.center().y - total_h * 0.5).round();
+        let y2 = (y1 + h1 + line_gap).round();
+        let bottom_y = y2 + h2;
+
+        ui.painter()
+            .galley(Pos2::new(text_left_x, y1), galley1, line1_color);
+        ui.painter()
+            .galley(Pos2::new(text_left_x, y2), galley2, pal.muted);
+
+        (text_left_x, (y1 + bottom_y) * 0.5)
+    } else {
+        let h1 = galley1.size().y;
+        let y1 = (tile_rect.center().y - h1 * 0.5).round();
+        ui.painter()
+            .galley(Pos2::new(text_left_x, y1), galley1, line1_color);
+
+        (text_left_x, y1 + h1 * 0.5)
+    }
+}
+
+/// Renders the shared file summary row:
+/// 36px icon tile + 12px gap + name + meta line, 48px high (36px content + 12px bottom pad),
+/// with a 1px bottom line (`pal.line`).
+/// Returns `(row_rect, icon_box, text_left_x, text_mid_y)`.
 pub fn render_file_summary_row(
     ui: &mut egui::Ui,
     pal: &ThemeColors,
     state: &DownloadWindowState,
-) {
+) -> (Rect, Rect, f32, f32) {
     let card_w = ui.available_width();
-    let card_rect = ui.allocate_space(Vec2::new(card_w, 48.0)).1;
+    let card_rect = ui.allocate_space(Vec2::new(card_w, FILE_SUMMARY_ROW_HEIGHT)).1;
 
-    ui.painter().line_segment(
-        [card_rect.left_bottom(), card_rect.right_bottom()],
-        Stroke::new(1.0_f32, pal.line),
+    let icon_box = Rect::from_min_size(
+        Pos2::new(card_rect.left(), card_rect.top()),
+        Vec2::splat(SUMMARY_TILE_SIZE),
     );
-
-    let mid_y = card_rect.center().y;
-    let icon_box = Rect::from_center_size(Pos2::new(card_rect.left() + 18.0, mid_y), Vec2::splat(34.0));
     ui.painter().rect_filled(icon_box, shapes::R_SM, pal.accent_soft);
     let icon_rect = Rect::from_center_size(icon_box.center(), Vec2::splat(18.0));
     icons::draw_category_symbol(ui.painter(), icon_rect, &state.category, pal.accent);
@@ -818,33 +1282,62 @@ pub fn render_file_summary_row(
     };
     let meta_text = build_file_summary_meta(state);
 
-    let text_rect = Rect::from_min_max(
-        Pos2::new(card_rect.left() + 44.0, card_rect.top() + 4.0),
-        Pos2::new(card_rect.right() - 8.0, card_rect.bottom() - 4.0),
+    let (text_left_x, text_mid_y) = paint_tile_two_line_text(
+        ui,
+        pal,
+        icon_box,
+        card_rect.right(),
+        display_name,
+        13.5,
+        pal.text,
+        Some(&meta_text),
     );
 
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-        ui.set_clip_rect(text_rect);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(display_name)
-                    .size(13.5)
-                    .strong()
-                    .color(pal.text),
-            )
-            .truncate(),
-        );
+    let (div_rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(div_rect, 0.0, pal.line);
 
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(meta_text)
-                    .size(12.0)
-                    .color(pal.muted),
-            )
-            .truncate(),
+    (card_rect, icon_box, text_left_x, text_mid_y)
+}
+
+/// Renders a 36px status tile + 12px gap + status text row so the tile size, vertical centering,
+/// and text left edge match `render_file_summary_row` identically.
+pub fn render_status_tile_row(
+    ui: &mut egui::Ui,
+    pal: &ThemeColors,
+    is_error: bool,
+    title: &str,
+    title_color: Color32,
+    subtitle: Option<&str>,
+) -> (Rect, f32, f32) {
+    let row_w = ui.available_width();
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, SUMMARY_TILE_SIZE), egui::Sense::hover());
+
+    let tile_rect = Rect::from_min_size(row_rect.min, Vec2::splat(SUMMARY_TILE_SIZE));
+    ui.painter().rect_filled(tile_rect, shapes::R_SM, pal.raise);
+    if is_error {
+        ui.painter().text(
+            tile_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "!",
+            egui::FontId::proportional(20.0),
+            pal.danger,
         );
-    });
+    } else {
+        icons::draw_check(ui.painter(), tile_rect.shrink(9.0), pal.accent);
+    }
+
+    let (text_left_x, text_mid_y) = paint_tile_two_line_text(
+        ui,
+        pal,
+        tile_rect,
+        row_rect.right(),
+        title,
+        15.0,
+        title_color,
+        subtitle,
+    );
+
+    (tile_rect, text_left_x, text_mid_y)
 }
 
 /// Renders the complete IDM-style download window content (Title Bar + Central Panel + Footer).
@@ -859,16 +1352,38 @@ pub fn render_download_window_content(
     if !state.has_painted {
         #[cfg(windows)]
         {
-            let hwnd = crate::platform::windows::get_dialog_window();
-            if !hwnd.is_null() {
+            let is_screenshot = std::env::args().any(|a| {
+                let clean = a.trim_matches('"').trim_matches('\'');
+                clean.starts_with("--screenshot") || clean.starts_with("--view")
+            });
+            if is_screenshot {
                 state.has_painted = true;
-                crate::platform::log_daemon(&format!(
-                    "STEP: first paint for window stage={:?}, url='{}'",
-                    state.stage, state.url
-                ));
-                crate::platform::windows::show_download_window_hwnd(hwnd);
+            } else if ctx.viewport_id() == egui::ViewportId::ROOT {
+                let hwnd = crate::platform::windows::get_main_dashboard_window();
+                if !hwnd.is_null() {
+                    state.has_painted = true;
+                    crate::platform::log_daemon(&format!(
+                        "STEP: first paint for root popup stage={:?}, url='{}'",
+                        state.stage, state.url
+                    ));
+                    crate::platform::windows::show_root_popup_window();
+                } else {
+                    ctx.request_repaint();
+                }
             } else {
-                ctx.request_repaint();
+                let hwnd = crate::platform::windows::get_child_dialog_window();
+                if !hwnd.is_null() {
+                    state.has_painted = true;
+                    crate::platform::log_daemon(&format!(
+                        "STEP: first paint for child dialog stage={:?}, url='{}'",
+                        state.stage, state.url
+                    ));
+                    crate::platform::windows::focus_child_dialog_window(
+                        state.window_pos.map(|p| (p.x, p.y)),
+                    );
+                } else {
+                    ctx.request_repaint();
+                }
             }
         }
         #[cfg(not(windows))]
@@ -935,12 +1450,12 @@ pub fn render_download_window_content(
             render_window_footer(ui, pal, state, &mut outcome);
         });
 
-    // 3. Central Panel (Height: 285px = 380 - 36 - 59)
+    // 3. Central Panel (Height: 255px = 350 - 36 - 59)
     egui::CentralPanel::default()
         .frame(
             egui::Frame::none()
                 .fill(pal.surface)
-                .inner_margin(Margin { left: 24.0, right: 24.0, top: 20.0, bottom: 16.0 }),
+                .inner_margin(Margin { left: 24.0, right: 24.0, top: 18.0, bottom: 10.0 }),
         )
         .show(ctx, |ui| {
             render_window_body(ui, ctx, pal, state, &mut outcome);
@@ -1142,6 +1657,7 @@ fn render_window_body(
 ) {
     match &state.stage {
         DownloadWindowStage::Info => {
+            let prev_filename = state.filename.clone();
             let is_reading = state.info_status == InfoLookupStatus::ReadingInfo;
             let info_err = match &state.info_status {
                 InfoLookupStatus::Failed { error } => Some(error.as_str()),
@@ -1185,324 +1701,687 @@ fn render_window_body(
                 state.use_link_as_is();
             }
             if add_outcome.url_changed {
+                state.user_edited_filename = false;
+                state.user_changed_category = false;
                 state.host = extract_host(&state.url);
                 state.retry_info_lookup();
                 *outcome = DownloadWindowOutcome::UrlChanged;
+            } else if state.filename != prev_filename {
+                state.user_edited_filename = true;
             }
             if add_outcome.category_changed {
+                state.user_changed_category = true;
                 *outcome = DownloadWindowOutcome::CategoryChanged;
             }
             if add_outcome.open_settings {
                 *outcome = DownloadWindowOutcome::OpenSettings;
             }
         }
-        DownloadWindowStage::Connecting => {
-            render_view_a_downloading(ui, ctx, pal, state);
-        }
-        DownloadWindowStage::Downloading => {
-            render_view_a_downloading(ui, ctx, pal, state);
-        }
-        DownloadWindowStage::Paused => {
-            render_view_b_paused(ui, pal, state);
-        }
-        DownloadWindowStage::Processing => {
-            render_view_a_downloading(ui, ctx, pal, state);
-        }
-        DownloadWindowStage::Complete => {
-            render_view_c_complete(ui, pal, state, outcome);
-        }
-        DownloadWindowStage::Failed { reason } => {
-            render_view_d_failed(ui, pal, state, reason);
+        DownloadWindowStage::Connecting
+        | DownloadWindowStage::Downloading
+        | DownloadWindowStage::Paused
+        | DownloadWindowStage::Processing
+        | DownloadWindowStage::Complete
+        | DownloadWindowStage::Failed { .. } => {
+            render_transfer_view_layout(ui, ctx, pal, state);
         }
     }
 }
 
-fn render_view_a_downloading(
+/// Single unified progress snapshot shared across the Download File Info window,
+/// the main download list Progress column, and Windows taskbar progress.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnifiedProgressSnapshot {
+    pub done_bytes: u64,
+    pub total_bytes: Option<u64>,
+    /// `None` when total size is unknown (indeterminate); `0.0..=0.99` while active; `1.0` when complete.
+    pub ratio: Option<f64>,
+    /// `None` when total size is unknown; `0..=99` while active; `100` when complete.
+    pub percent: Option<u32>,
+    pub is_processing: bool,
+    pub is_indeterminate: bool,
+}
+
+pub fn ratio_to_clamped_percent(ratio: f64, completed: bool) -> u32 {
+    if completed {
+        100
+    } else {
+        ((ratio.clamp(0.0, 0.99) * 100.0).round() as u32).min(99)
+    }
+}
+
+pub fn compute_unified_progress(
+    status: &str,
+    record_done: u64,
+    record_total: Option<u64>,
+    live_prog: Option<&rustget_core::DownloadProgress>,
+) -> UnifiedProgressSnapshot {
+    let done_bytes = record_done.max(live_prog.map(|p| p.downloaded_bytes).unwrap_or(0));
+    let total_bytes = live_prog
+        .and_then(|p| p.total_bytes)
+        .or(record_total)
+        .map(|t| t.max(done_bytes));
+
+    if status.eq_ignore_ascii_case("completed")
+        || live_prog
+            .map(|p| p.status == rustget_core::DownloadStatus::Completed)
+            .unwrap_or(false)
+    {
+        return UnifiedProgressSnapshot {
+            done_bytes,
+            total_bytes,
+            ratio: Some(1.0),
+            percent: Some(100),
+            is_processing: false,
+            is_indeterminate: false,
+        };
+    }
+
+    let is_processing = live_prog
+        .map(|p| {
+            matches!(
+                p.status,
+                rustget_core::DownloadStatus::Processing | rustget_core::DownloadStatus::Verifying
+            )
+        })
+        .unwrap_or(false);
+
+    if let Some(tot) = total_bytes.filter(|&t| t > 0) {
+        let ratio = live_prog
+            .and_then(|p| p.progress_ratio)
+            .unwrap_or_else(|| (done_bytes as f64 / tot as f64).clamp(0.0, 0.99))
+            .clamp(0.0, 0.99);
+        let percent = ratio_to_clamped_percent(ratio, false);
+        UnifiedProgressSnapshot {
+            done_bytes,
+            total_bytes: Some(tot),
+            ratio: Some(ratio),
+            percent: Some(percent),
+            is_processing,
+            is_indeterminate: false,
+        }
+    } else {
+        UnifiedProgressSnapshot {
+            done_bytes,
+            total_bytes: None,
+            ratio: None,
+            percent: None,
+            is_processing,
+            is_indeterminate: status.eq_ignore_ascii_case("downloading") || is_processing,
+        }
+    }
+}
+
+pub fn compute_window_progress_snapshot(state: &DownloadWindowState) -> UnifiedProgressSnapshot {
+    if state.stage == DownloadWindowStage::Complete {
+        let tot = state.disp_total.or(state.total_bytes).or(state.file_size);
+        let done = tot.unwrap_or(state.disp_downloaded.max(state.downloaded_bytes));
+        return UnifiedProgressSnapshot {
+            done_bytes: done,
+            total_bytes: tot,
+            ratio: Some(1.0),
+            percent: Some(100),
+            is_processing: false,
+            is_indeterminate: false,
+        };
+    }
+
+    let is_processing = state.stage == DownloadWindowStage::Processing;
+    let done = state.disp_downloaded;
+    let tot = state.disp_total.or(state.total_bytes);
+
+    if let Some(t) = tot.filter(|&t| t > 0) {
+        let ratio = state
+            .disp_ratio
+            .unwrap_or_else(|| {
+                let raw = (done as f64 / t as f64).clamp(0.0, 0.99);
+                state.max_progress_ratio.max(raw).clamp(0.0, 0.99)
+            })
+            .clamp(0.0, 0.99);
+        UnifiedProgressSnapshot {
+            done_bytes: done.min(t),
+            total_bytes: Some(t),
+            ratio: Some(ratio),
+            percent: Some(ratio_to_clamped_percent(ratio, false)),
+            is_processing,
+            is_indeterminate: state.stage == DownloadWindowStage::Connecting && ratio == 0.0,
+        }
+    } else {
+        UnifiedProgressSnapshot {
+            done_bytes: done,
+            total_bytes: None,
+            ratio: None,
+            percent: None,
+            is_processing,
+            is_indeterminate: matches!(
+                state.stage,
+                DownloadWindowStage::Connecting
+                    | DownloadWindowStage::Downloading
+                    | DownloadWindowStage::Processing
+            ),
+        }
+    }
+}
+
+pub fn compute_taskbar_progress_args(
+    stage: &DownloadWindowStage,
+    disp_ratio: Option<f64>,
+) -> (u32, u64, u64) {
+    const SCALE: u64 = 10_000;
+    match stage {
+        DownloadWindowStage::Info | DownloadWindowStage::Complete => {
+            (crate::platform::TBPF_NOPROGRESS, 0, 0)
+        }
+        DownloadWindowStage::Processing => (crate::platform::TBPF_INDETERMINATE, 0, 0),
+        DownloadWindowStage::Connecting => {
+            if let Some(r) = disp_ratio.filter(|&r| r > 0.0) {
+                let num = (r.clamp(0.0, 0.99) * SCALE as f64).round() as u64;
+                (crate::platform::TBPF_NORMAL, num, SCALE)
+            } else {
+                (crate::platform::TBPF_INDETERMINATE, 0, 0)
+            }
+        }
+        DownloadWindowStage::Downloading => {
+            if let Some(r) = disp_ratio {
+                let num = (r.clamp(0.0, 0.99) * SCALE as f64).round() as u64;
+                (crate::platform::TBPF_NORMAL, num, SCALE)
+            } else {
+                (crate::platform::TBPF_INDETERMINATE, 0, 0)
+            }
+        }
+        DownloadWindowStage::Paused => {
+            if let Some(r) = disp_ratio {
+                let num = (r.clamp(0.0, 0.99) * SCALE as f64).round() as u64;
+                (crate::platform::TBPF_PAUSED, num, SCALE)
+            } else {
+                (crate::platform::TBPF_PAUSED, 0, SCALE)
+            }
+        }
+        DownloadWindowStage::Failed { .. } => {
+            if let Some(r) = disp_ratio {
+                let num = (r.clamp(0.0, 0.99) * SCALE as f64).round() as u64;
+                (crate::platform::TBPF_ERROR, num.max(1), SCALE)
+            } else {
+                (crate::platform::TBPF_ERROR, 1, SCALE)
+            }
+        }
+    }
+}
+
+pub fn build_transfer_headline(state: &DownloadWindowState) -> String {
+    let snap = compute_window_progress_snapshot(state);
+    match &state.stage {
+        DownloadWindowStage::Connecting => "Connecting…".to_string(),
+        DownloadWindowStage::Processing => "Processing…".to_string(),
+        DownloadWindowStage::Downloading => match (state.stream_phase, snap.percent) {
+            (rustget_core::StreamPhase::Video, Some(pct)) => {
+                format!("Downloading video… {}%", pct)
+            }
+            (rustget_core::StreamPhase::Audio, Some(pct)) => {
+                format!("Downloading audio… {}%", pct)
+            }
+            (rustget_core::StreamPhase::Single, Some(pct)) => format!("Downloading… {}%", pct),
+            (rustget_core::StreamPhase::Video, None) => "Downloading video…".to_string(),
+            (rustget_core::StreamPhase::Audio, None) => "Downloading audio…".to_string(),
+            (rustget_core::StreamPhase::Single, None) => "Downloading…".to_string(),
+        },
+        DownloadWindowStage::Paused => match snap.percent {
+            Some(pct) => format!("Paused · {}%", pct),
+            None => "Paused".to_string(),
+        },
+        DownloadWindowStage::Complete => "Download complete".to_string(),
+        DownloadWindowStage::Failed { .. } => "Download failed".to_string(),
+        DownloadWindowStage::Info => String::new(),
+    }
+}
+
+pub fn build_transfer_stats_line(state: &DownloadWindowState) -> (String, Option<String>) {
+    let snap = compute_window_progress_snapshot(state);
+    let step_label = state
+        .stream_step
+        .filter(|&(_, total)| total >= 2)
+        .map(|(step, total)| format!("Step {} of {}", step, total));
+
+    let text = match &state.stage {
+        DownloadWindowStage::Connecting => {
+            let is_torrent = rustget_core::torrent::is_torrent_url(&state.url);
+            if snap.done_bytes > 0 {
+                if let Some(tot) = snap.total_bytes {
+                    format!(
+                        "{} of {}",
+                        format_size_1dec(snap.done_bytes),
+                        format_size_1dec(tot)
+                    )
+                } else {
+                    format!("Downloaded {}", format_size_1dec(snap.done_bytes))
+                }
+            } else if let Some(tot) = snap.total_bytes.or(state.file_size) {
+                if is_torrent {
+                    format!("Connecting to peers… (0 B of {})", format_size_1dec(tot))
+                } else {
+                    format!("0 B of {}", format_size_1dec(tot))
+                }
+            } else if is_torrent {
+                "Connecting to peers…".to_string()
+            } else {
+                "Waiting for server…".to_string()
+            }
+        }
+        DownloadWindowStage::Processing => {
+            if let Some(tot) = snap.total_bytes {
+                format!(
+                    "{} of {} · Merging streams…",
+                    format_size_1dec(tot),
+                    format_size_1dec(tot)
+                )
+            } else {
+                "Merging streams…".to_string()
+            }
+        }
+        DownloadWindowStage::Downloading => {
+            if state.stalled {
+                "Waiting for data…".to_string()
+            } else if let Some(tot) = snap.total_bytes {
+                let eta_str = state
+                    .disp_eta_seconds
+                    .map(format_time_left)
+                    .unwrap_or_else(|| "--".to_string());
+                format!(
+                    "{} of {} · {} · {} left",
+                    format_size_1dec(snap.done_bytes),
+                    format_size_1dec(tot),
+                    format_speed_1dec(state.disp_speed_bps),
+                    eta_str
+                )
+            } else if state.disp_speed_bps > 0.0 {
+                format!(
+                    "Downloaded {} · {}",
+                    format_size_1dec(snap.done_bytes),
+                    format_speed_1dec(state.disp_speed_bps)
+                )
+            } else {
+                format!("Downloaded {}", format_size_1dec(snap.done_bytes))
+            }
+        }
+        DownloadWindowStage::Paused => {
+            if let Some(tot) = snap.total_bytes {
+                format!(
+                    "{} of {}",
+                    format_size_1dec(snap.done_bytes),
+                    format_size_1dec(tot)
+                )
+            } else {
+                format!("Paused at {}", format_size_1dec(snap.done_bytes))
+            }
+        }
+        _ => String::new(),
+    };
+
+    (text, step_label)
+}
+
+/// Measures text in the normal proportional UI font (`FontFamily::Proportional`) while giving
+/// ASCII digits `'0'..='9'` uniform tabular advance widths (`tnum`), so numeric stats never jitter.
+pub fn measure_tabular_proportional_text(
+    fonts: &egui::epaint::Fonts,
+    text: &str,
+    size: f32,
+) -> f32 {
+    let font_id = egui::FontId::proportional(size);
+    let digit_w = ('0'..='9')
+        .map(|d| fonts.glyph_width(&font_id, d))
+        .fold(0.0_f32, f32::max);
+
+    let mut total_w = 0.0_f32;
+    let mut non_digit_run = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            if !non_digit_run.is_empty() {
+                total_w += fonts
+                    .layout_no_wrap(
+                        std::mem::take(&mut non_digit_run),
+                        font_id.clone(),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x;
+            }
+            total_w += digit_w;
+        } else {
+            non_digit_run.push(ch);
+        }
+    }
+    if !non_digit_run.is_empty() {
+        total_w += fonts
+            .layout_no_wrap(non_digit_run, font_id, Color32::WHITE)
+            .size()
+            .x;
+    }
+    total_w
+}
+
+/// Renders the stats line using the normal proportional UI font (`FontFamily::Proportional`, size 12)
+/// with tabular figures for digits `'0'..='9'`, plus optional muted `"Step 1 of 2"` on the right.
+pub fn render_tabular_stats_row(
+    ui: &mut egui::Ui,
+    pal: &ThemeColors,
+    stats_text: &str,
+    step_label: Option<&str>,
+) -> Rect {
+    let font_id = egui::FontId::proportional(12.0);
+    let row_h = ui.fonts(|f| f.row_height(&font_id)).max(15.0);
+    let (row_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::hover());
+
+    let digit_w = ui.fonts(|f| {
+        ('0'..='9')
+            .map(|d| f.glyph_width(&font_id, d))
+            .fold(0.0_f32, f32::max)
+    });
+
+    let mut x = row_rect.left();
+    let y = row_rect.top();
+    let mut non_digit_run = String::new();
+
+    for ch in stats_text.chars() {
+        if ch.is_ascii_digit() {
+            if !non_digit_run.is_empty() {
+                let galley = ui.fonts(|f| {
+                    f.layout_no_wrap(
+                        std::mem::take(&mut non_digit_run),
+                        font_id.clone(),
+                        pal.muted,
+                    )
+                });
+                let gw = galley.size().x;
+                ui.painter().galley(Pos2::new(x, y), galley, pal.muted);
+                x += gw;
+            }
+            let d_galley =
+                ui.fonts(|f| f.layout_no_wrap(ch.to_string(), font_id.clone(), pal.muted));
+            let dw = d_galley.size().x;
+            let dx = ((digit_w - dw) * 0.5).max(0.0);
+            ui.painter()
+                .galley(Pos2::new(x + dx, y), d_galley, pal.muted);
+            x += digit_w;
+        } else {
+            non_digit_run.push(ch);
+        }
+    }
+    if !non_digit_run.is_empty() {
+        let galley = ui.fonts(|f| f.layout_no_wrap(non_digit_run, font_id.clone(), pal.muted));
+        ui.painter().galley(Pos2::new(x, y), galley, pal.muted);
+    }
+
+    if let Some(step_str) = step_label {
+        let step_font = egui::FontId::proportional(11.5);
+        ui.painter().text(
+            Pos2::new(row_rect.right(), row_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            step_str,
+            step_font,
+            pal.muted,
+        );
+    }
+
+    row_rect
+}
+
+/// Formats a target path when unfocused so that if `full_path` overflows `max_px`,
+/// the END of the path (the file name) is always shown, prefixed by `"…"`.
+pub fn format_path_tail_for_width(ui: &egui::Ui, full_path: &str, max_px: f32) -> String {
+    if full_path.is_empty() || max_px <= 16.0 {
+        return full_path.to_string();
+    }
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let measure = |s: &str| -> f32 {
+        ui.fonts(|f| {
+            f.layout_no_wrap(s.to_string(), font_id.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+
+    if measure(full_path) <= max_px {
+        return full_path.to_string();
+    }
+
+    let chars: Vec<char> = full_path.chars().collect();
+    let n = chars.len();
+    // Binary search the earliest start index `lo` such that `"…" + chars[lo..]` fits `max_px`
+    let mut lo = 1usize;
+    let mut hi = n;
+    let mut best_start = n.saturating_sub(1);
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let tail: String = chars[mid..].iter().collect();
+        let candidate = format!("…{}", tail);
+        if measure(&candidate) <= max_px {
+            best_start = mid;
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let tail: String = chars[best_start..].iter().collect();
+    format!("…{}", tail)
+}
+
+/// Shared layout metrics returned by `render_transfer_view_layout` so tests can verify
+/// that Downloading, Paused, Complete, and Failed views share identical spacing and alignment.
+#[derive(Clone, Copy, Debug)]
+pub struct TransferLayoutMetrics {
+    pub file_row_rect: Rect,
+    pub divider_y: f32,
+    pub status_top_y: f32,
+    pub file_text_left_x: f32,
+    pub status_text_left_x: f32,
+    pub file_tile_mid_y: f32,
+    pub file_text_mid_y: f32,
+    pub status_tile_mid_y: f32,
+    pub status_text_mid_y: f32,
+    pub path_label_top_y: f32,
+    pub status_bottom_y: f32,
+}
+
+/// Unified layout function shared by the Downloading (Connecting/Downloading/Processing),
+/// Paused, Complete, and Failed views so spacing and alignment can never drift.
+pub fn render_transfer_view_layout(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     pal: &ThemeColors,
-    state: &DownloadWindowState,
-) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-
-    // File summary row in every view
-    render_file_summary_row(ui, pal, state);
-
-    ui.add_space(14.0);
-
-    // Status line: "Connecting…", "Downloading… 42%", or "Processing…" (16px, weight 600)
-    let raw_ratio = if let Some(tot) = state.total_bytes.or(state.disp_total) {
-        if tot > 0 {
-            (state.downloaded_bytes as f32 / tot as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-
-    let bar_id = egui::Id::new((ctx.viewport_id(), "dl_progress_bar", &state.dialog_id));
-    let smooth_ratio = if matches!(state.stage, DownloadWindowStage::Downloading) {
-        ctx.animate_value_with_time(bar_id, raw_ratio, 0.25)
-    } else {
-        raw_ratio
-    };
-
-    let status_text = match state.stage {
-        DownloadWindowStage::Connecting => "Connecting…".to_string(),
-        DownloadWindowStage::Processing => "Processing…".to_string(),
-        _ => {
-            if state.disp_total.is_some() || state.total_bytes.is_some() {
-                format!("Downloading… {:.0}%", smooth_ratio * 100.0)
-            } else {
-                format!("Downloading… {}", format_size_1dec(state.downloaded_bytes))
-            }
-        }
-    };
-
-    ui.label(
-        egui::RichText::new(status_text)
-            .size(16.0)
-            .strong()
-            .color(pal.text),
-    );
-
-    ui.add_space(8.0);
-
-    // Progress bar: 6px high, rounded, accent fill, track = raise color
-    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
-    ui.painter().rect_filled(track_rect, 3.0, pal.raise);
-
-    let has_known_total = state.disp_total.is_some() || state.file_size.is_some();
-    let use_indeterminate = (state.stage == DownloadWindowStage::Processing)
-        || (state.stage == DownloadWindowStage::Connecting && !has_known_total)
-        || (state.stage != DownloadWindowStage::Connecting && state.disp_total.is_none());
-
-    if use_indeterminate {
-        // Indeterminate bar animation
-        let time = ctx.input(|i| i.time);
-        let cycle = (time * 0.8).fract() as f32;
-        let bar_w = track_rect.width() * 0.3;
-        let start_x = track_rect.left() + (track_rect.width() + bar_w) * cycle - bar_w;
-        let ind_rect = Rect::from_min_size(
-            Pos2::new(start_x.clamp(track_rect.left(), track_rect.right()), track_rect.top()),
-            Vec2::new(bar_w, 6.0),
-        ).intersect(track_rect);
-        ui.painter().rect_filled(ind_rect, 3.0, pal.accent);
-    } else {
-        let fill_w = (track_rect.width() * smooth_ratio).max(if smooth_ratio > 0.0 { 4.0 } else { 0.0 });
-        let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, 6.0));
-        ui.painter().rect_filled(fill_rect, 3.0, pal.accent);
-    }
-
-    ui.add_space(8.0);
-
-    // Stats line: "27.7 MB of 66.0 MB · 5.2 MB/s · 7 s left" (12px, muted, tabular numbers)
-    // C) Cancel confirmation: replaces the stats line with "Cancel this download? The partial file will be deleted."
-    if state.confirming_cancel {
-        ui.label(
-            egui::RichText::new("Cancel this download? The partial file will be deleted.")
-                .size(12.0)
-                .color(pal.danger)
-                .strong(),
-        );
-    } else {
-        let stats_text = match state.stage {
-            DownloadWindowStage::Connecting => {
-                let is_torrent = rustget_core::torrent::is_torrent_url(&state.url);
-                if let Some(tot) = state.disp_total.or(state.file_size) {
-                    if is_torrent {
-                        format!("Connecting to peers… (0.0 B of {})", format_size_1dec(tot))
-                    } else {
-                        format!("Connecting… (0.0 B of {})", format_size_1dec(tot))
-                    }
-                } else if is_torrent {
-                    "Connecting to peers…".to_string()
-                } else {
-                    "Connecting…".to_string()
-                }
-            }
-            DownloadWindowStage::Processing => "Processing…".to_string(),
-            _ => {
-                if let Some(tot) = state.disp_total {
-                    let eta_str = state.disp_eta_seconds.map(format_time_left).unwrap_or_else(|| "--".to_string());
-                    format!(
-                        "{} of {} · {} · {} left",
-                        format_size_1dec(state.disp_downloaded),
-                        format_size_1dec(tot),
-                        format_speed_1dec(state.disp_speed_bps),
-                        eta_str
-                    )
-                } else {
-                    format!("Downloaded {}", format_size_1dec(state.disp_downloaded))
-                }
-            }
-        };
-
-        ui.label(
-            egui::RichText::new(stats_text)
-                .size(12.0)
-                .color(pal.muted)
-                .monospace(),
-        );
-    }
-
-    ui.add_space(14.0);
-
-    // "Saving to" label + read-only path field
-    ui.label(egui::RichText::new("Saving to").size(12.0).color(pal.muted));
-    ui.add_space(4.0);
-
-    let full_target = if !state.target_path.is_empty() {
-        state.target_path.clone()
-    } else {
-        let clean_dir = state.save_dir.trim_end_matches(['\\', '/']);
-        format!("{}\\{}", clean_dir, state.filename)
-    };
-
-    let mut path_disp = full_target.clone();
-    let text_edit = egui::TextEdit::singleline(&mut path_disp)
-        .desired_width(ui.available_width())
-        .interactive(false)
-        .margin(Margin::symmetric(10.0, 7.0));
-    ui.add(text_edit).on_hover_text(&full_target);
-}
-
-fn render_view_b_paused(
-    ui: &mut egui::Ui,
-    pal: &ThemeColors,
-    state: &DownloadWindowState,
-) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-
-    // File summary row
-    render_file_summary_row(ui, pal, state);
-
-    ui.add_space(14.0);
-
-    // Status line: "Paused · 42%"
-    let ratio = if let Some(tot) = state.disp_total {
-        if tot > 0 {
-            (state.disp_downloaded as f32 / tot as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-
-    let status_text = if state.disp_total.is_some() {
-        format!("Paused · {:.0}%", ratio * 100.0)
-    } else {
-        format!("Paused · {}", format_size_1dec(state.disp_downloaded))
-    };
-
-    ui.label(
-        egui::RichText::new(status_text)
-            .size(16.0)
-            .strong()
-            .color(pal.text),
-    );
-
-    ui.add_space(8.0);
-
-    // Progress bar in muted color (track = raise color)
-    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
-    ui.painter().rect_filled(track_rect, 3.0, pal.raise);
-    let fill_w = (track_rect.width() * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
-    let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, 6.0));
-    ui.painter().rect_filled(fill_rect, 3.0, pal.muted);
-
-    ui.add_space(8.0);
-
-    // Stats line: no speed or time left. If cancel confirmation, show message
-    if state.confirming_cancel {
-        ui.label(
-            egui::RichText::new("Cancel this download? The partial file will be deleted.")
-                .size(12.0)
-                .color(pal.danger)
-                .strong(),
-        );
-    } else {
-        let stats_text = if let Some(tot) = state.disp_total {
-            format!("{} of {}", format_size_1dec(state.disp_downloaded), format_size_1dec(tot))
-        } else {
-            format!("Paused at {}", format_size_1dec(state.disp_downloaded))
-        };
-
-        ui.label(
-            egui::RichText::new(stats_text)
-                .size(12.0)
-                .color(pal.muted)
-                .monospace(),
-        );
-    }
-
-    ui.add_space(14.0);
-
-    // "Saving to"
-    ui.label(egui::RichText::new("Saving to").size(12.0).color(pal.muted));
-    ui.add_space(4.0);
-
-    let full_target = if !state.target_path.is_empty() {
-        state.target_path.clone()
-    } else {
-        let clean_dir = state.save_dir.trim_end_matches(['\\', '/']);
-        format!("{}\\{}", clean_dir, state.filename)
-    };
-
-    let mut path_disp = full_target.clone();
-    let text_edit = egui::TextEdit::singleline(&mut path_disp)
-        .desired_width(ui.available_width())
-        .interactive(false)
-        .margin(Margin::symmetric(10.0, 7.0));
-    ui.add(text_edit).on_hover_text(&full_target);
-}
-
-fn render_view_c_complete(
-    ui: &mut egui::Ui,
-    pal: &ThemeColors,
     state: &mut DownloadWindowState,
-    _outcome: &mut DownloadWindowOutcome,
-) {
-    ui.spacing_mut().item_spacing.y = 0.0;
+) -> TransferLayoutMetrics {
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-    render_file_summary_row(ui, pal, state);
+    // 1. File summary row (36px tile + 12px gap + name/meta, 48px high + 1px bottom line)
+    let (file_row_rect, file_tile_rect, file_text_left_x, file_text_mid_y) =
+        render_file_summary_row(ui, pal, state);
+    let file_tile_mid_y = file_tile_rect.center().y;
+    let divider_y = file_row_rect.bottom();
 
-    ui.add_space(12.0);
+    // 16px gap below the 1px divider line
+    ui.add_space(SECTION_GAP);
 
-    // 36px check icon tile, "Download complete" (16px, weight 600), "Saved 66.0 MB" in muted text
-    ui.horizontal(|ui| {
-        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
-        ui.painter().rect_filled(icon_rect, shapes::R_SM, pal.raise);
-        let inner_rect = icon_rect.shrink(8.0);
-        icons::draw_check(ui.painter(), inner_rect, pal.accent);
+    let status_top_y = ui.cursor().min.y;
+    let mut status_text_left_x = ui.cursor().min.x;
+    let mut status_tile_mid_y = status_top_y + SUMMARY_TILE_SIZE * 0.5;
+    let mut status_text_mid_y = status_tile_mid_y;
 
-        ui.add_space(shapes::S2);
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new("Download complete")
+    let snap = compute_window_progress_snapshot(state);
+
+    // 2. Stage-specific status section
+    match &state.stage {
+        DownloadWindowStage::Connecting
+        | DownloadWindowStage::Downloading
+        | DownloadWindowStage::Processing => {
+            let status_text = build_transfer_headline(state);
+
+            let lbl_resp = ui.label(
+                egui::RichText::new(status_text)
                     .size(16.0)
                     .strong()
                     .color(pal.text),
             );
-            ui.add_space(2.0);
-            let saved_size = state.total_bytes
-                .or(Some(state.downloaded_bytes))
-                .or(state.file_size)
-                .map(format_size_1dec)
-                .unwrap_or_else(|| "66.0 MB".to_string());
-            ui.label(
-                egui::RichText::new(format!("Saved {}", saved_size))
-                    .size(12.0)
-                    .color(pal.muted),
+            status_text_left_x = lbl_resp.rect.left();
+
+            ui.add_space(8.0);
+
+            let (track_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
+            ui.painter().rect_filled(track_rect, 3.0, pal.raise);
+
+            if state.stage == DownloadWindowStage::Processing {
+                // Full bar with animated indeterminate shimmer during ffmpeg stream merge
+                ui.painter().rect_filled(track_rect, 3.0, pal.accent);
+                let time = ctx.input(|i| i.time);
+                let cycle = (time * 0.9).fract() as f32;
+                let band_w = (track_rect.width() * 0.28).max(24.0);
+                let start_x = track_rect.left() + (track_rect.width() + band_w) * cycle - band_w;
+                let shimmer_rect = Rect::from_min_size(
+                    Pos2::new(
+                        start_x.clamp(track_rect.left(), track_rect.right()),
+                        track_rect.top(),
+                    ),
+                    Vec2::new(band_w, 6.0),
+                )
+                .intersect(track_rect);
+                let shimmer_col = Color32::from_rgba_unmultiplied(255, 255, 255, 96);
+                ui.painter().rect_filled(shimmer_rect, 3.0, shimmer_col);
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else if snap.is_indeterminate || snap.ratio.is_none() {
+                let time = ctx.input(|i| i.time);
+                let cycle = (time * 0.8).fract() as f32;
+                let bar_w = track_rect.width() * 0.3;
+                let start_x = track_rect.left() + (track_rect.width() + bar_w) * cycle - bar_w;
+                let ind_rect = Rect::from_min_size(
+                    Pos2::new(
+                        start_x.clamp(track_rect.left(), track_rect.right()),
+                        track_rect.top(),
+                    ),
+                    Vec2::new(bar_w, 6.0),
+                )
+                .intersect(track_rect);
+                ui.painter().rect_filled(ind_rect, 3.0, pal.accent);
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else if let Some(r) = snap.ratio {
+                let ratio_f32 = r.clamp(0.0, 0.99) as f32;
+                let fill_w = (track_rect.width() * ratio_f32)
+                    .max(if ratio_f32 > 0.0 { 4.0 } else { 0.0 });
+                let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, 6.0));
+                ui.painter().rect_filled(fill_rect, 3.0, pal.accent);
+            }
+
+            ui.add_space(8.0);
+
+            if state.confirming_cancel {
+                ui.label(
+                    egui::RichText::new("Cancel this download? The partial file will be deleted.")
+                        .size(12.0)
+                        .color(pal.danger)
+                        .strong(),
+                );
+            } else {
+                let (stats_text, step_label) = build_transfer_stats_line(state);
+                render_tabular_stats_row(ui, pal, &stats_text, step_label.as_deref());
+            }
+        }
+        DownloadWindowStage::Paused => {
+            let status_text = build_transfer_headline(state);
+
+            let lbl_resp = ui.label(
+                egui::RichText::new(status_text)
+                    .size(16.0)
+                    .strong()
+                    .color(pal.text),
             );
-        });
-    });
+            status_text_left_x = lbl_resp.rect.left();
 
-    ui.add_space(14.0);
+            ui.add_space(8.0);
 
-    // "Saved file" label, "Copy path" small button at right
+            let (track_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
+            ui.painter().rect_filled(track_rect, 3.0, pal.raise);
+            if let Some(r) = snap.ratio {
+                let ratio_f32 = r.clamp(0.0, 0.99) as f32;
+                let fill_w =
+                    (track_rect.width() * ratio_f32).max(if ratio_f32 > 0.0 { 4.0 } else { 0.0 });
+                let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, 6.0));
+                ui.painter().rect_filled(fill_rect, 3.0, pal.muted);
+            }
+
+            ui.add_space(8.0);
+
+            if state.confirming_cancel {
+                ui.label(
+                    egui::RichText::new("Cancel this download? The partial file will be deleted.")
+                        .size(12.0)
+                        .color(pal.danger)
+                        .strong(),
+                );
+            } else {
+                let (stats_text, step_label) = build_transfer_stats_line(state);
+                render_tabular_stats_row(ui, pal, &stats_text, step_label.as_deref());
+            }
+        }
+        DownloadWindowStage::Complete => {
+            let subtitle = build_complete_status_subtitle(state);
+            let (tile_rect, text_x, text_mid_y) = render_status_tile_row(
+                ui,
+                pal,
+                false,
+                "Download complete",
+                pal.text,
+                subtitle.as_deref(),
+            );
+            status_text_left_x = text_x;
+            status_tile_mid_y = tile_rect.center().y;
+            status_text_mid_y = text_mid_y;
+        }
+        DownloadWindowStage::Failed { reason } => {
+            let pct = match snap.percent {
+                Some(p) => format!("{}%", p),
+                None => format_size_1dec(snap.done_bytes),
+            };
+            let nice_reason = format_failed_reason(reason);
+            let subtext = format!("{} · {} is saved and can be resumed", nice_reason, pct);
+            let (tile_rect, text_x, text_mid_y) = render_status_tile_row(
+                ui,
+                pal,
+                true,
+                "Download failed",
+                pal.danger,
+                Some(&subtext),
+            );
+            status_text_left_x = text_x;
+            status_tile_mid_y = tile_rect.center().y;
+            status_text_mid_y = text_mid_y;
+
+            ui.add_space(8.0);
+
+            let (track_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
+            ui.painter().rect_filled(track_rect, 3.0, pal.raise);
+            let ratio_f32 = snap.ratio.unwrap_or(0.0).clamp(0.0, 0.99) as f32;
+            let fill_w =
+                (track_rect.width() * ratio_f32).max(if ratio_f32 > 0.0 { 4.0 } else { 0.0 });
+            let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, 6.0));
+            ui.painter().rect_filled(fill_rect, 3.0, pal.danger);
+        }
+        DownloadWindowStage::Info => {}
+    }
+
+    let status_bottom_y = ui.cursor().min.y;
+
+    // 16px uniform gap before path section in all views
+    ui.add_space(SECTION_GAP);
+
+    let path_label_top_y = ui.cursor().min.y;
+
+    // 3. Shared target path section ("Saved file" + [Copy path] in Complete, "Saving to" otherwise)
     let full_target = if !state.target_path.is_empty() {
         state.target_path.clone()
     } else {
@@ -1510,130 +2389,78 @@ fn render_view_c_complete(
         format!("{}\\{}", clean_dir, state.filename)
     };
 
-    let mut clicked_copy = false;
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Saved file").size(12.0).color(pal.muted));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let is_copied = state.copy_button_copied_at.map(|t| t.elapsed() < Duration::from_millis(1500)).unwrap_or(false);
+    let avail_w = ui.available_width();
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 16.0), egui::Sense::hover());
+    if state.stage == DownloadWindowStage::Complete {
+        let mut clicked_copy = false;
+        let mut hdr_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(hdr_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        hdr_ui.spacing_mut().item_spacing = Vec2::ZERO;
+        hdr_ui.label(egui::RichText::new("Saved file").size(12.0).color(pal.muted));
+        hdr_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let is_copied = state
+                .copy_button_copied_at
+                .map(|t| t.elapsed() < Duration::from_millis(1500))
+                .unwrap_or(false);
             let label = if is_copied { "Copied" } else { "Copy path" };
-            let copy_btn = egui::Button::new(
-                egui::RichText::new(label)
-                    .size(11.5)
-                    .color(pal.accent),
-            )
-            .fill(Color32::TRANSPARENT);
-
-            if ui.add(copy_btn).clicked() {
+            let copy_resp = ui.add(
+                egui::Label::new(egui::RichText::new(label).size(12.0).color(pal.accent))
+                    .sense(egui::Sense::click()),
+            );
+            if copy_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 ui.output_mut(|o| o.copied_text = full_target.clone());
                 clicked_copy = true;
             }
         });
-    });
-    if clicked_copy {
-        state.copy_button_copied_at = Some(Instant::now());
+        if clicked_copy {
+            state.copy_button_copied_at = Some(Instant::now());
+        }
+    } else {
+        let mut hdr_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(hdr_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        hdr_ui.spacing_mut().item_spacing = Vec2::ZERO;
+        hdr_ui.label(egui::RichText::new("Saving to").size(12.0).color(pal.muted));
     }
 
     ui.add_space(4.0);
 
-    // Read-only path field below
-    let mut path_disp = full_target.clone();
-    let text_edit = egui::TextEdit::singleline(&mut path_disp)
-        .desired_width(ui.available_width())
-        .interactive(false)
+    let path_id = ui.make_persistent_id(("saving_to_field", &state.dialog_id));
+    let is_focused = ui.memory(|m| m.has_focus(path_id));
+    let inner_text_w = (avail_w - 24.0).max(0.0);
+    let path_disp_str = if is_focused {
+        full_target.clone()
+    } else {
+        format_path_tail_for_width(ui, &full_target, inner_text_w)
+    };
+    let mut path_slice: &str = path_disp_str.as_str();
+    let text_edit = egui::TextEdit::singleline(&mut path_slice)
+        .id(path_id)
+        .desired_width(avail_w)
         .margin(Margin::symmetric(10.0, 7.0));
     ui.add(text_edit).on_hover_text(&full_target);
-}
 
-fn render_view_d_failed(
-    ui: &mut egui::Ui,
-    pal: &ThemeColors,
-    state: &DownloadWindowState,
-    reason: &str,
-) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-
-    render_file_summary_row(ui, pal, state);
-
-    ui.add_space(10.0);
-
-    // 36px error icon tile, "Download failed" (16px, weight 600), short reason and "42% is saved and can be resumed"
-    ui.horizontal(|ui| {
-        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
-        ui.painter().rect_filled(icon_rect, shapes::R_SM, pal.raise);
-        let center = icon_rect.center();
-        ui.painter().text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            "!",
-            egui::FontId::proportional(22.0),
-            pal.danger,
-        );
-
-        ui.add_space(shapes::S2);
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new("Download failed")
-                    .size(16.0)
-                    .strong()
-                    .color(pal.danger),
-            );
-            ui.add_space(2.0);
-            let pct = if let Some(tot) = state.disp_total {
-                if tot > 0 {
-                    format!("{:.0}%", (state.disp_downloaded as f32 / tot as f32 * 100.0).clamp(0.0, 100.0))
-                } else {
-                    format_size_1dec(state.disp_downloaded)
-                }
-            } else {
-                format_size_1dec(state.disp_downloaded)
-            };
-            let nice_reason = format_failed_reason(reason);
-            let subtext = format!("{} · {} is saved and can be resumed", nice_reason, pct);
-            ui.label(
-                egui::RichText::new(subtext)
-                    .size(12.0)
-                    .color(pal.muted),
-            );
-        });
-    });
-
-    ui.add_space(10.0);
-
-    // Progress bar in danger color
-    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
-    ui.painter().rect_filled(track_rect, 3.0, pal.raise);
-    let ratio = if let Some(tot) = state.disp_total {
-        if tot > 0 {
-            (state.disp_downloaded as f32 / tot as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-    let fill_w = (track_rect.width() * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
-    let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, 6.0));
-    ui.painter().rect_filled(fill_rect, 3.0, pal.danger);
-
-    ui.add_space(10.0);
-
-    // Target path
-    ui.label(egui::RichText::new("Saving to").size(12.0).color(pal.muted));
-    ui.add_space(4.0);
-
-    let full_target = if !state.target_path.is_empty() {
-        state.target_path.clone()
-    } else {
-        let clean_dir = state.save_dir.trim_end_matches(['\\', '/']);
-        format!("{}\\{}", clean_dir, state.filename)
-    };
-
-    let mut path_disp = full_target.clone();
-    let text_edit = egui::TextEdit::singleline(&mut path_disp)
-        .desired_width(ui.available_width())
-        .interactive(false)
-        .margin(Margin::symmetric(10.0, 7.0));
-    ui.add(text_edit).on_hover_text(&full_target);
+    TransferLayoutMetrics {
+        file_row_rect,
+        divider_y,
+        status_top_y,
+        file_text_left_x,
+        status_text_left_x,
+        file_tile_mid_y,
+        file_text_mid_y,
+        status_tile_mid_y,
+        status_text_mid_y,
+        path_label_top_y,
+        status_bottom_y,
+    }
 }
 
 fn render_window_footer(

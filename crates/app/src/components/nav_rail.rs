@@ -7,6 +7,7 @@ use crate::theme::{shapes, ThemeColors};
 pub enum StatusFilter {
     All,
     Downloading,
+    Queued,
     Completed,
     Paused,
 }
@@ -14,6 +15,7 @@ pub enum StatusFilter {
 pub struct StatusCounts {
     pub all: usize,
     pub downloading: usize,
+    pub queued: usize,
     pub completed: usize,
     pub paused: usize,
 }
@@ -49,16 +51,25 @@ pub fn render_category_sidebar(
             ui.add_space(8.0);
 
             type NavStatusItem = (StatusFilter, &'static str, usize, fn(&Painter, Rect, Color32));
-            let status_items: [NavStatusItem; 4] = [
+            let status_items: [NavStatusItem; 5] = [
                 (StatusFilter::All, "All Downloads", status_counts.all, icons::draw_all),
                 (StatusFilter::Downloading, "Downloading", status_counts.downloading, icons::draw_download),
+                (StatusFilter::Queued, "Queued", status_counts.queued, icons::draw_play),
                 (StatusFilter::Completed, "Completed", status_counts.completed, icons::draw_check),
                 (StatusFilter::Paused, "Paused", status_counts.paused, icons::draw_pause),
             ];
 
             for (st, label, count, icon_fn) in status_items {
-                if render_nav_item(ui, pal, *selected_status == st, label, count, icon_fn) {
+                let is_active = if st == StatusFilter::All {
+                    *selected_status == StatusFilter::All && *selected_category == CategoryFilter::All
+                } else {
+                    *selected_status == st
+                };
+                if render_nav_item(ui, pal, is_active, label, count, icon_fn) {
                     *selected_status = st;
+                    if st == StatusFilter::All {
+                        *selected_category = CategoryFilter::All;
+                    }
                 }
                 ui.add_space(2.0);
             }

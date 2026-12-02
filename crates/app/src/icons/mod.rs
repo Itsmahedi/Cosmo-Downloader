@@ -270,6 +270,45 @@ pub fn draw_other(painter: &Painter, rect: Rect, color: Color32) {
     draw_documents(painter, rect, color);
 }
 
+pub fn draw_clock(painter: &Painter, rect: Rect, color: Color32) {
+    let w = (rect.width() * 0.105).clamp(1.25_f32, 1.55_f32);
+    let stroke = Stroke::new(w, color);
+    let c = pt(rect, 0.5, 0.5);
+    let r = rect.width().min(rect.height()) * (8.5 / 24.0);
+    painter.circle_stroke(c, r, stroke);
+    painter.line_segment([pt(rect, 0.5, 7.2 / 24.0), c], stroke);
+    painter.line_segment([c, pt(rect, 15.8 / 24.0, 14.2 / 24.0)], stroke);
+}
+
+pub fn draw_calendar_clock(painter: &Painter, rect: Rect, color: Color32) {
+    let w = (rect.width() * 0.095).clamp(1.25_f32, 1.55_f32);
+    let stroke = Stroke::new(w, color);
+
+    // Calendar binding rings
+    painter.line_segment([pt(rect, 7.5 / 24.0, 3.0 / 24.0), pt(rect, 7.5 / 24.0, 6.0 / 24.0)], stroke);
+    painter.line_segment([pt(rect, 13.5 / 24.0, 3.0 / 24.0), pt(rect, 13.5 / 24.0, 6.0 / 24.0)], stroke);
+
+    // Calendar frame (cut away at bottom-right for clock badge)
+    let tl = pt(rect, 4.0 / 24.0, 5.0 / 24.0);
+    let tr = pt(rect, 17.5 / 24.0, 5.0 / 24.0);
+    let r_mid = pt(rect, 17.5 / 24.0, 10.2 / 24.0);
+    let bl = pt(rect, 4.0 / 24.0, 19.0 / 24.0);
+    let b_mid = pt(rect, 10.2 / 24.0, 19.0 / 24.0);
+
+    painter.line_segment([tl, tr], stroke);
+    painter.line_segment([tr, r_mid], stroke);
+    painter.line_segment([tl, bl], stroke);
+    painter.line_segment([bl, b_mid], stroke);
+    painter.line_segment([pt(rect, 4.0 / 24.0, 8.8 / 24.0), pt(rect, 17.5 / 24.0, 8.8 / 24.0)], stroke);
+
+    // Clock badge in bottom-right
+    let cc = pt(rect, 16.5 / 24.0, 16.5 / 24.0);
+    let cr = rect.width().min(rect.height()) * (4.6 / 24.0);
+    painter.circle_stroke(cc, cr, stroke);
+    painter.line_segment([pt(rect, 16.5 / 24.0, 14.0 / 24.0), cc], stroke);
+    painter.line_segment([cc, pt(rect, 18.4 / 24.0, 17.5 / 24.0)], stroke);
+}
+
 pub fn draw_category_symbol(painter: &Painter, rect: Rect, category: &str, color: Color32) {
     let cat_lower = category.trim().to_ascii_lowercase();
     match cat_lower.as_str() {

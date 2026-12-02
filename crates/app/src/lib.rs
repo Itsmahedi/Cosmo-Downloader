@@ -192,7 +192,9 @@ pub fn run() -> eframe::Result<()> {
                 }
             }
 
-            platform::windows::show_download_popup_window();
+            // Never call show_download_popup_window() from the exiting second process:
+            // the running primary instance handles showing either the popup or dashboard
+            // on its own UI thread after deduplicating and setting window state.
             std::process::exit(0);
         }
         _instance_mutex_guard = mutex_handle;
@@ -297,15 +299,31 @@ pub fn run() -> eframe::Result<()> {
             .with_active(true)
             .with_always_on_top();
     } else if start_minimized && !is_screenshot_mode {
-        viewport = viewport
-            .with_app_id("cosmo-downloader")
-            .with_title(APP_TITLE)
-            .with_decorations(false)
-            .with_inner_size([1000.0, 640.0])
-            .with_min_inner_size([760.0, 480.0])
-            .with_resizable(true)
-            .with_visible(false)
-            .with_active(false);
+        #[cfg(windows)]
+        {
+            viewport = viewport
+                .with_app_id("cosmo-downloader")
+                .with_title(APP_TITLE)
+                .with_decorations(false)
+                .with_position([-32000.0, -32000.0])
+                .with_inner_size([1.0, 1.0])
+                .with_resizable(true)
+                .with_taskbar(false)
+                .with_visible(true)
+                .with_active(false);
+        }
+        #[cfg(not(windows))]
+        {
+            viewport = viewport
+                .with_app_id("cosmo-downloader")
+                .with_title(APP_TITLE)
+                .with_decorations(false)
+                .with_inner_size([1000.0, 640.0])
+                .with_min_inner_size([760.0, 480.0])
+                .with_resizable(true)
+                .with_visible(false)
+                .with_active(false);
+        }
     } else {
         let (win_w, win_h) = custom_size.unwrap_or((1000.0, 640.0));
         viewport = viewport

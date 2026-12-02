@@ -1,15 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use eframe::egui::{self, pos2, Pos2, Rect, Rounding, Stroke, Vec2};
+use eframe::egui::{self, pos2, Color32, Painter, Pos2, Rect, Rounding, Stroke, Vec2};
 use rustget_core::{
-    db::DownloadRecord,
+    db::{DownloadRecord, FileSchedule},
     downloader::DownloadProgress,
     queue::QueueManager,
     speed::SpeedTracker,
 };
 use crate::icons;
 use crate::platform;
-use crate::theme::ThemeColors;
+use crate::theme::{shapes, ThemeColors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortColumn {
@@ -24,7 +24,10 @@ pub enum SortColumn {
 #[derive(Default)]
 pub struct TableAction {
     pub request_delete_ids: Vec<String>,
+    pub request_schedule_ids: Vec<String>,
+    pub cancel_schedule_ids: Vec<String>,
     pub add_download_clicked: bool,
+    pub clear_filters_clicked: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -32,8 +35,11 @@ pub fn render_download_table(
     ui: &mut egui::Ui,
     pal: &ThemeColors,
     rows: &[&DownloadRecord],
+    total_downloads: usize,
     progress_map: &HashMap<String, DownloadProgress>,
     ema_speeds: &HashMap<String, f64>,
+    file_schedules: &HashMap<String, FileSchedule>,
+    schedule_use_12h: bool,
     selected_ids: &mut HashSet<String>,
     queue: &Arc<QueueManager>,
     sort_col: &mut SortColumn,
@@ -75,16 +81,33 @@ pub fn render_download_table(
     if !compact {
         draw_sort_header(ui, pal, th_rect, cols.size_x, 92.0, "Size", SortColumn::Size, sort_col, sort_asc);
     }
-    draw_sort_header(ui, pal, th_rect, cols.prog_x, cols.prog_w, "Progress", SortColumn::Progress, sort_col, sort_asc);
+    if cols.show_prog {
+        draw_sort_header(ui, pal, th_rect, cols.prog_x, cols.prog_w, "Progress", SortColumn::Progress, sort_col, sort_asc);
+    }
     if !compact {
         draw_sort_header(ui, pal, th_rect, cols.speed_x, 100.0, "Speed", SortColumn::Speed, sort_col, sort_asc);
     }
-    let status_w = if compact { 96.0 } else { 108.0 };
+    let status_w = if compact { 118.0 } else { 134.0 };
     draw_sort_header(ui, pal, th_rect, cols.status_x, status_w, "Status", SortColumn::Status, sort_col, sort_asc);
 
     // Rows area (.rows)
     if rows.is_empty() {
-        if crate::components::empty_state::render_empty_state(
+        if total_downloads > 0 {
+            let subtitle = format!(
+                "{} saved download{} hidden by the active filter",
+                total_downloads,
+                if total_downloads == 1 { "" } else { "s" }
+            );
+            if crate::components::empty_state::render_empty_state(
+                ui,
+                pal,
+                "No downloads in this view",
+                &subtitle,
+                "Show All Downloads",
+            ) {
+                table_action.clear_filters_clicked = true;
+            }
+        } else if crate::components::empty_state::render_empty_state(
             ui,
             pal,
             "No downloads yet",
@@ -102,8 +125,27 @@ pub fn render_download_table(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for record in rows {
-                if let Some(del_id) = render_table_row(ui, pal, record, progress_map, ema_speeds, selected_ids, queue, compact) {
+                let row_act = render_table_row(
+                    ui,
+                    pal,
+                    record,
+                    rows,
+                    progress_map,
+                    ema_speeds,
+                    file_schedules,
+                    schedule_use_12h,
+                    selected_ids,
+                    queue,
+                    compact,
+                );
+                if let Some(del_id) = row_act.delete_id {
                     table_action.request_delete_ids.push(del_id);
+                }
+                if !row_act.schedule_ids.is_empty() {
+                    table_action.request_schedule_ids = row_act.schedule_ids;
+                }
+                if !row_act.cancel_schedule_ids.is_empty() {
+                    table_action.cancel_schedule_ids = row_act.cancel_schedule_ids;
                 }
             }
         });
@@ -173,6 +215,7 @@ struct ColLayout {
     size_x: f32,
     prog_x: f32,
     prog_w: f32,
+    show_prog: bool,
     speed_x: f32,
     status_x: f32,
 }
@@ -185,18 +228,34 @@ fn compute_columns(row_rect: Rect, compact: bool) -> ColLayout {
 
     let cb_w = 36.0;
     let size_w = if compact { 0.0 } else { 92.0 };
-    let prog_w = if compact { 150.0 } else { 170.0 };
     let speed_w = if compact { 0.0 } else { 100.0 };
-    let status_w = if compact { 96.0 } else { 108.0 };
-
-    let status_x = right - status_w;
-    let speed_x = if compact { status_x } else { status_x - gap - speed_w };
-    let prog_x = speed_x - gap - prog_w;
-    let size_x = if compact { prog_x } else { prog_x - gap - size_w };
+    let status_w = if compact { 118.0 } else { 134.0 };
 
     let cb_x = left;
     let name_x = cb_x + cb_w + gap;
-    let name_w = (size_x - gap - name_x).max(80.0);
+    let status_x = (right - status_w).max(name_x + gap);
+    let speed_x = if compact { status_x } else { status_x - gap - speed_w };
+
+    // Only show Progress if there is enough room for a readable File name (>= 100px) + Progress (>= 80px)
+    let avail_for_name_and_prog = speed_x - name_x;
+    let desired_prog_w = if compact { 150.0 } else { 170.0 };
+    let (show_prog, prog_w) = if compact && avail_for_name_and_prog < 192.0 {
+        (false, 0.0)
+    } else if compact && avail_for_name_and_prog < desired_prog_w + gap + 100.0 {
+        (true, (avail_for_name_and_prog - gap - 100.0).max(80.0))
+    } else {
+        (true, desired_prog_w)
+    };
+
+    let prog_x = if show_prog { speed_x - gap - prog_w } else { speed_x };
+    let size_x = if compact { prog_x } else { prog_x - gap - size_w };
+
+    let name_right = if compact {
+        if show_prog { prog_x - gap } else { status_x - gap }
+    } else {
+        size_x - gap
+    };
+    let name_w = (name_right - name_x).max(0.0);
 
     ColLayout {
         cb_x,
@@ -205,9 +264,41 @@ fn compute_columns(row_rect: Rect, compact: bool) -> ColLayout {
         size_x,
         prog_x,
         prog_w,
+        show_prog,
         speed_x,
         status_x,
     }
+}
+
+#[derive(Default)]
+struct RowAction {
+    delete_id: Option<String>,
+    schedule_ids: Vec<String>,
+    cancel_schedule_ids: Vec<String>,
+}
+
+fn context_menu_icon_button(
+    ui: &mut egui::Ui,
+    pal: &ThemeColors,
+    label: &str,
+    draw_icon: fn(&Painter, Rect, Color32),
+) -> bool {
+    let desired_w = ui.available_width().max(168.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(desired_w, 24.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, shapes::R_SM, pal.raise);
+    }
+    let icon_color = if resp.hovered() { pal.text } else { pal.accent };
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), Vec2::splat(14.5));
+    draw_icon(ui.painter(), icon_rect, icon_color);
+    ui.painter().text(
+        pos2(rect.left() + 26.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        pal.text,
+    );
+    resp.clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,13 +306,16 @@ fn render_table_row(
     ui: &mut egui::Ui,
     pal: &ThemeColors,
     record: &DownloadRecord,
+    all_rows: &[&DownloadRecord],
     progress_map: &HashMap<String, DownloadProgress>,
     ema_speeds: &HashMap<String, f64>,
+    file_schedules: &HashMap<String, FileSchedule>,
+    schedule_use_12h: bool,
     selected_ids: &mut HashSet<String>,
     queue: &Arc<QueueManager>,
     compact: bool,
-) -> Option<String> {
-    let mut delete_request = None;
+) -> RowAction {
+    let mut row_action = RowAction::default();
     let row_rect = ui.allocate_space(Vec2::new(ui.available_width(), 48.0)).1;
     let cols = compute_columns(row_rect, compact);
 
@@ -257,14 +351,27 @@ fn render_table_row(
     }
 
     if row_resp.double_clicked() {
-        if record.status == "completed" {
-            platform::shell_open_file(&record.target_path);
-        } else if record.status == "paused" || record.status == "failed" {
-            let q_id = record.id.clone();
-            let q = Arc::clone(queue);
-            tokio::spawn(async move {
-                let _ = q.resume(&q_id).await;
-            });
+        selected_ids.insert(record.id.clone());
+        let dbl_key = egui::Id::new("cosmo_row_dblclick_debounce");
+        let now = std::time::Instant::now();
+        let allow_open = ui.ctx().data_mut(|d| {
+            if let Some(prev) = d.get_temp::<std::time::Instant>(dbl_key) {
+                if now.duration_since(prev) < std::time::Duration::from_millis(650) {
+                    return false;
+                }
+            }
+            d.insert_temp(dbl_key, now);
+            true
+        });
+        if allow_open {
+            let path_to_show = if std::path::Path::new(&record.target_path).exists() {
+                &record.target_path
+            } else if !record.part_path.is_empty() && std::path::Path::new(&record.part_path).exists() {
+                &record.part_path
+            } else {
+                &record.target_path
+            };
+            platform::shell_open_folder_and_select(path_to_show);
         }
     }
 
@@ -277,7 +384,7 @@ fn render_table_row(
     }
 
     row_resp.context_menu(|ui| {
-        ui.set_min_width(160.0);
+        ui.set_min_width(184.0);
         if record.status == "completed" {
             if ui.button("Open file").clicked() {
                 platform::shell_open_file(&record.target_path);
@@ -288,23 +395,47 @@ fn render_table_row(
                 ui.close_menu();
             }
             ui.separator();
-        } else if record.status == "downloading" || record.status == "queued" {
-            if ui.button("Pause").clicked() {
-                let q_id = record.id.clone();
-                let q = Arc::clone(queue);
-                tokio::spawn(async move {
-                    let _ = q.pause(&q_id).await;
-                });
+        } else {
+            if record.status == "downloading" || record.status == "queued" {
+                if ui.button("Pause").clicked() {
+                    queue.request_pause(&record.id);
+                    ui.close_menu();
+                }
+            } else if record.status == "paused" || record.status == "failed" {
+                let lbl = if record.status == "failed" { "Retry" } else { "Resume" };
+                if ui.button(lbl).clicked() {
+                    queue.request_resume(&record.id);
+                    ui.close_menu();
+                }
+            }
+
+            let target_ids: Vec<String> = if selected_ids.contains(&record.id) && selected_ids.len() > 1 {
+                let mut ids = vec![record.id.clone()];
+                for r in all_rows {
+                    if r.id != record.id && r.status != "completed" && selected_ids.contains(&r.id) {
+                        ids.push(r.id.clone());
+                    }
+                }
+                ids
+            } else {
+                vec![record.id.clone()]
+            };
+
+            let is_scheduled = file_schedules.contains_key(&record.id)
+                || (target_ids.len() > 1 && target_ids.iter().all(|id| file_schedules.contains_key(id)));
+            let any_scheduled = target_ids.iter().any(|id| file_schedules.contains_key(id));
+
+            let sched_label = if is_scheduled {
+                "Edit schedule..."
+            } else {
+                "Schedule download..."
+            };
+            if context_menu_icon_button(ui, pal, sched_label, icons::draw_calendar_clock) {
+                row_action.schedule_ids = target_ids.clone();
                 ui.close_menu();
             }
-        } else if record.status == "paused" || record.status == "failed" {
-            let lbl = if record.status == "failed" { "Retry" } else { "Resume" };
-            if ui.button(lbl).clicked() {
-                let q_id = record.id.clone();
-                let q = Arc::clone(queue);
-                tokio::spawn(async move {
-                    let _ = q.resume(&q_id).await;
-                });
+            if any_scheduled && ui.button("Cancel schedule").clicked() {
+                row_action.cancel_schedule_ids = target_ids;
                 ui.close_menu();
             }
         }
@@ -314,24 +445,20 @@ fn render_table_row(
         }
         ui.separator();
         if ui.button("Delete").clicked() {
-            delete_request = Some(record.id.clone());
+            row_action.delete_id = Some(record.id.clone());
             ui.close_menu();
         }
     });
 
     let live_prog = progress_map.get(&record.id);
-    let downloaded = live_prog.map(|p| p.downloaded_bytes).unwrap_or(record.downloaded_bytes);
-    let total = live_prog.and_then(|p| p.total_bytes).or(record.total_size);
-    let pct = match total {
-        Some(t) if t > 0 => ((downloaded as f64) / (t as f64) * 100.0).clamp(0.0, 100.0),
-        _ => {
-            if record.status == "completed" {
-                100.0
-            } else {
-                0.0
-            }
-        }
-    };
+    let unified = crate::dialogs::download_window::compute_unified_progress(
+        &record.status,
+        record.downloaded_bytes,
+        record.total_size,
+        live_prog,
+    );
+    let downloaded = unified.done_bytes;
+    let total = unified.total_bytes;
 
     let mid_y = row_rect.center().y;
 
@@ -381,34 +508,77 @@ fn render_table_row(
     }
 
     // Col 4: Progress bar (3px) + 5px gap + pct
-    let bar_y = row_rect.top() + 13.0;
-    let bar_rect = Rect::from_min_size(pos2(cols.prog_x, bar_y), Vec2::new(cols.prog_w, 3.0));
-    let track_color = if hovered { pal.line } else { pal.raise };
-    ui.painter().rect_filled(bar_rect, Rounding::same(2.0), track_color);
+    if cols.show_prog {
+        let bar_y = row_rect.top() + 13.0;
+        let bar_rect = Rect::from_min_size(pos2(cols.prog_x, bar_y), Vec2::new(cols.prog_w, 3.0));
+        let track_color = if hovered { pal.line } else { pal.raise };
+        ui.painter().rect_filled(bar_rect, Rounding::same(2.0), track_color);
 
-    let is_paused = record.status == "paused";
-    let fill_color = if is_paused { pal.muted } else { pal.accent };
-    let ratio = (pct / 100.0).clamp(0.0, 1.0) as f32;
-    let fill_w = (cols.prog_w * ratio).max(if ratio > 0.0 { 2.0 } else { 0.0 });
-    if fill_w > 0.0 {
-        ui.painter().rect_filled(
-            Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 3.0)),
-            Rounding::same(2.0),
-            fill_color,
+        let is_paused = record.status == "paused";
+        let fill_color = if is_paused { pal.muted } else { pal.accent };
+
+        if unified.is_processing {
+            ui.painter()
+                .rect_filled(bar_rect, Rounding::same(2.0), pal.accent);
+            let time = ui.ctx().input(|i| i.time);
+            let cycle = (time * 0.9).fract() as f32;
+            let band_w = (cols.prog_w * 0.3).max(12.0);
+            let start_x = bar_rect.left() + (cols.prog_w + band_w) * cycle - band_w;
+            let shimmer_rect = Rect::from_min_size(
+                pos2(start_x.clamp(bar_rect.left(), bar_rect.right()), bar_y),
+                Vec2::new(band_w, 3.0),
+            )
+            .intersect(bar_rect);
+            ui.painter().rect_filled(
+                shimmer_rect,
+                Rounding::same(2.0),
+                eframe::egui::Color32::from_rgba_unmultiplied(255, 255, 255, 96),
+            );
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        } else if unified.is_indeterminate {
+            let time = ui.ctx().input(|i| i.time);
+            let cycle = (time * 0.8).fract() as f32;
+            let band_w = (cols.prog_w * 0.3).max(12.0);
+            let start_x = bar_rect.left() + (cols.prog_w + band_w) * cycle - band_w;
+            let ind_rect = Rect::from_min_size(
+                pos2(start_x.clamp(bar_rect.left(), bar_rect.right()), bar_y),
+                Vec2::new(band_w, 3.0),
+            )
+            .intersect(bar_rect);
+            ui.painter()
+                .rect_filled(ind_rect, Rounding::same(2.0), fill_color);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        } else if let Some(r) = unified.ratio {
+            let ratio = (r as f32).clamp(0.0, 1.0);
+            let fill_w = (cols.prog_w * ratio).max(if ratio > 0.0 { 2.0 } else { 0.0 });
+            if fill_w > 0.0 {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 3.0)),
+                    Rounding::same(2.0),
+                    fill_color,
+                );
+            }
+        }
+
+        let pct_text = match unified.percent {
+            Some(pct) => format!("{}%", pct),
+            None => "—".to_string(),
+        };
+        ui.painter().text(
+            pos2(cols.prog_x, bar_y + 3.0 + 5.0),
+            egui::Align2::LEFT_TOP,
+            pct_text,
+            egui::FontId::proportional(12.0),
+            pal.muted,
         );
     }
 
-    ui.painter().text(
-        pos2(cols.prog_x, bar_y + 3.0 + 5.0),
-        egui::Align2::LEFT_TOP,
-        format!("{}%", pct.round() as u32),
-        egui::FontId::proportional(12.0),
-        pal.muted,
-    );
-
     // Col 5: Speed
     if !compact {
-        let speed_str = if record.status == "downloading" {
+        let is_stalled = live_prog.map(|p| p.stalled).unwrap_or(false);
+        let speed_str = if record.status == "downloading" && !is_stalled && !unified.is_processing {
             let speed = live_prog
                 .map(|p| ema_speeds.get(&record.id).copied().unwrap_or(p.speed_bps))
                 .unwrap_or(0.0);
@@ -426,21 +596,14 @@ fn render_table_row(
     }
 
     // Col 6: Status
-    let status_label = match record.status.as_str() {
-        "downloading" => "Downloading",
-        "paused" => "Paused",
-        "completed" => "Completed",
-        "queued" => "Queued",
-        "failed" => "Failed",
-        other => other,
-    };
-    let status_color = if record.status == "failed" {
-        pal.danger
-    } else if record.status == "downloading" {
-        pal.accent
+    let waiting_schedule = if record.status == "paused" {
+        file_schedules
+            .get(&record.id)
+            .filter(|fs| !fs.is_active_window)
     } else {
-        pal.muted
+        None
     };
+
     let status_rect = Rect::from_min_max(
         pos2(cols.status_x, row_rect.top()),
         pos2(row_rect.right() - 8.0, row_rect.bottom()),
@@ -451,16 +614,61 @@ fn render_table_row(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     status_ui.set_clip_rect(status_rect);
-    status_ui.add(
-        egui::Label::new(
-            egui::RichText::new(status_label)
-                .size(12.0)
-                .color(status_color),
-        )
-        .truncate()
-        .selectable(false),
-    );
-    delete_request
+    status_ui.spacing_mut().item_spacing.x = 0.0;
+
+    if let Some(sched) = waiting_schedule {
+        let amber = crate::dialogs::settings::warn_color(pal);
+        let sched_text = format!(
+            "Starts {}",
+            crate::dialogs::schedule::format_schedule_time(
+                sched.start_hour,
+                sched.start_minute,
+                schedule_use_12h
+            )
+        );
+        let (clock_rect, _) = status_ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+        icons::draw_clock(status_ui.painter(), clock_rect, amber);
+        status_ui.add_space(5.0);
+        status_ui.add(
+            egui::Label::new(
+                egui::RichText::new(sched_text)
+                    .size(12.0)
+                    .color(amber),
+            )
+            .truncate()
+            .selectable(false),
+        );
+    } else {
+        let status_label = if unified.is_processing && record.status == "downloading" {
+            "Processing…"
+        } else {
+            match record.status.as_str() {
+                "downloading" => "Downloading",
+                "paused" => "Paused",
+                "completed" => "Completed",
+                "queued" => "Queued",
+                "failed" => "Failed",
+                other => other,
+            }
+        };
+        let status_color = if record.status == "failed" {
+            pal.danger
+        } else if record.status == "downloading" {
+            pal.accent
+        } else {
+            pal.muted
+        };
+        status_ui.add(
+            egui::Label::new(
+                egui::RichText::new(status_label)
+                    .size(12.0)
+                    .color(status_color),
+            )
+            .truncate()
+            .selectable(false),
+        );
+    }
+    row_action
 }
 
 fn draw_checkbox(
