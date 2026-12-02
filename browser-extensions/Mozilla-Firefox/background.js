@@ -309,6 +309,7 @@ async function deliverToCosmo(data) {
   const bridgePayload = {
     url,
     filename: data.filename || null,
+    title: data.title || data.pageTitle || null,
     cookies: cookieHeader || null,
     referer: referer || null,
     user_agent: userAgent || null,
@@ -354,6 +355,7 @@ async function deliverToCosmo(data) {
     action: "download",
     url,
     filename: data.filename || null,
+    title: data.title || data.pageTitle || null,
     cookies: cookieHeader || null,
     referrer: referer || null,
     user_agent: userAgent || null,
@@ -922,6 +924,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           action: "download",
           url: message.url,
           filename: message.filename || "",
+          title: message.title || message.pageTitle || null,
           referrer: message.pageUrl || "",
           quality: message.quality || null,
           size: message.size || null,

@@ -1,7 +1,7 @@
 {
   "name": "com.cosmodownloader.downloader",
   "description": "CosmoDownloader Native Messaging Host for Google Chrome",
-  "path": "cosmodownloader-host.exe",
+  "path": "..\\..\\bin\\cosmodownloader-host.exe",
   "type": "stdio",
   "allowed_origins": [
     "chrome-extension://lbifcbhmdjlhmcfipfdodbdljmcbdanf/",

@@ -43,6 +43,8 @@ struct ExtensionMessage {
     action: Option<HostAction>,
     url: Option<String>,
     filename: Option<String>,
+    #[serde(default, alias = "page_title", alias = "pageTitle")]
+    title: Option<String>,
     cookies: Option<String>,
     #[serde(alias = "referrer")]
     referer: Option<String>,
@@ -386,6 +388,7 @@ async fn handle_message(msg: ExtensionMessage) -> HostResponse {
                     let payload = serde_json::json!({
                         "url": url,
                         "filename": msg.filename,
+                        "title": msg.title,
                         "cookies": msg.cookies,
                         "referer": msg.referer,
                         "user_agent": msg.user_agent,
@@ -426,6 +429,7 @@ async fn handle_message(msg: ExtensionMessage) -> HostResponse {
                 let payload = serde_json::json!({
                     "url": url,
                     "filename": msg.filename,
+                    "title": msg.title,
                     "cookies": msg.cookies,
                     "referer": msg.referer,
                     "user_agent": msg.user_agent,
@@ -563,6 +567,7 @@ async fn forward_to_bridge_server(
     let payload = serde_json::json!({
         "url": url,
         "filename": msg.filename,
+        "title": msg.title,
         "cookies": msg.cookies,
         "referer": msg.referer,
         "user_agent": msg.user_agent,
@@ -658,16 +663,22 @@ async fn queue_directly_in_db(
 }
 
 fn find_app_exe() -> Option<PathBuf> {
-    // 1. In the same directory as this native-host binary
+    // 1. In the same directory or parent directory (when host lives in bin/)
     if let Ok(mut exe) = std::env::current_exe() {
         exe.pop();
-        let candidate_win = exe.join("CosmoDownloader.exe");
-        if candidate_win.is_file() {
-            return Some(candidate_win);
+        let mut search_dirs = vec![exe.clone()];
+        if let Some(parent) = exe.parent() {
+            search_dirs.push(parent.to_path_buf());
         }
-        let candidate_legacy = exe.join("rustget-gui.exe");
-        if candidate_legacy.is_file() {
-            return Some(candidate_legacy);
+        for dir in search_dirs {
+            let candidate_win = dir.join("CosmoDownloader.exe");
+            if candidate_win.is_file() {
+                return Some(candidate_win);
+            }
+            let candidate_legacy = dir.join("rustget-gui.exe");
+            if candidate_legacy.is_file() {
+                return Some(candidate_legacy);
+            }
         }
     }
 
@@ -707,7 +718,13 @@ fn find_app_exe() -> Option<PathBuf> {
         }
     }
 
-    // 3. Standard non-admin & per-user Inno Setup install directories
+    // 3. Standard Program Files & per-user Inno Setup install directories
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let candidate = PathBuf::from(pf).join("Cosmo Downloader").join("CosmoDownloader.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
     if let Some(dirs) = directories::BaseDirs::new() {
         for candidate in [
             dirs.data_local_dir().join("Programs").join("Cosmo Downloader").join("CosmoDownloader.exe"),
