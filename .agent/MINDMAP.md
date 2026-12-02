@@ -15,14 +15,14 @@ Use this fast-lookup table to pinpoint the exact file for any feature or task:
 | **Desktop GUI / Entrypoint & Host** | [`crates/app/src/lib.rs`](../crates/app/src/lib.rs) | `run`, `handle_quit_command`, `CosmoDownloaderApp` re-exports |
 | **Main App State & Window Gate** | [`crates/app/src/app.rs`](../crates/app/src/app.rs) | `CosmoDownloaderApp`, `show_main_window`, `determine_launch_origin`, `LaunchOrigin`, `MainWindowReason` |
 | **UI Components (Table, Nav, Toolbar)** | [`crates/app/src/components/`](../crates/app/src/components/) | `render_download_table`, `render_category_sidebar`, `render_toolbar`, `render_menu_bar`, `render_title_bar`, `render_status_bar`, `render_empty_state` |
-| **IDM-style Download & Settings Dialogs** | [`crates/app/src/dialogs/`](../crates/app/src/dialogs/) | `render_download_window_content`, `DownloadWindowState`, `AddDialogState`, `OptionsDialogState` |
+| **IDM-style Download, Schedule & Settings Dialogs** | [`crates/app/src/dialogs/`](../crates/app/src/dialogs/) | `render_download_window_content`, `DownloadWindowState`, `AddDialogState`, `ScheduleDialogState`, `OptionsDialogState` |
 | **System Tray, Autostart & Win32 APIs** | [`crates/app/src/platform/`](../crates/app/src/platform/) | `build_system_tray`, `get_autostart_info`, `set_autostart_enabled`, `show_download_popup_window`, `shell_open_file`, `shell_open_folder_and_select` |
 | **Steel Slate Theme & Vector Icons** | [`crates/app/src/theme/`](../crates/app/src/theme/), [`crates/app/src/icons/`](../crates/app/src/icons/) | `configure_visuals`, `palette`, `shapes` |
 | **Multi-segment Chunk Downloader** | [`crates/core/src/downloader.rs`](../crates/core/src/downloader.rs) | `Downloader`, `DownloadOptions`, `DownloadProgress`, `DownloadStatus` |
 | **Byte Range & Segment Division** | [`crates/core/src/segment.rs`](../crates/core/src/segment.rs) | `Segment`, `calculate_segments` |
 | **URL Probing & Filename Extraction** | [`crates/core/src/probe.rs`](../crates/core/src/probe.rs) | `probe_url`, `FileInfo`, `extract_filename`, `sanitize_filename`, `resolve_unique_path` |
-| **Download Queue & Concurrency** | [`crates/core/src/queue.rs`](../crates/core/src/queue.rs) | `QueueManager`, `QueueEvent` |
-| **SQLite DB & Task Persistence** | [`crates/core/src/db.rs`](../crates/core/src/db.rs) | `Database`, `DownloadRecord`, migrations |
+| **Download Queue, Scheduling & Concurrency** | [`crates/core/src/queue.rs`](../crates/core/src/queue.rs) | `QueueManager`, `QueueEvent`, `FileScheduleParams`, `compute_next_occurrence_after` |
+| **SQLite DB & Task/Schedule Persistence** | [`crates/core/src/db.rs`](../crates/core/src/db.rs) | `Database`, `DownloadRecord`, `FileSchedule`, `ScheduleRepeat`, migrations |
 | **Local Bridge Server (IPC HTTP: 42424)** | [`crates/core/src/server.rs`](../crates/core/src/server.rs) | `BridgeServer`, `ExtensionDownloadRequest`, `spawn_on_demand_popup`, `get_or_create_bridge_token` |
 | **YouTube & yt-dlp Video Extraction** | [`crates/core/src/youtube.rs`](../crates/core/src/youtube.rs) | `query_video_formats`, `query_video_formats_with_headers`, `is_youtube_url`, `is_streaming_site` |
 | **BitTorrent & Magnet Handling** | [`crates/core/src/torrent.rs`](../crates/core/src/torrent.rs) | `is_torrent_url`, `is_magnet_link`, `extract_torrent_name`, `read_torrent_file_metadata` |
@@ -31,8 +31,8 @@ Use this fast-lookup table to pinpoint the exact file for any feature or task:
 | **Core Exports & Module Tree** | [`crates/core/src/lib.rs`](../crates/core/src/lib.rs) | Public `rustget_core` re-exports, `version`, `log_event` |
 | **Browser Native Messaging Host** | [`crates/native-host/src/lib.rs`](../crates/native-host/src/lib.rs) | `run`, `ExtensionMessage`, `HostResponse`, `--register`, `--unregister` |
 | **Command Line Interface (CLI)** | [`crates/cli/src/lib.rs`](../crates/cli/src/lib.rs) | `Cli`, `Commands` |
-| **Chromium Extension (MV3 `v1.2.8`)** | [`browser-extensions/Chrome-Edge-Brave-Opera/`](../browser-extensions/Chrome-Edge-Brave-Opera/) | `manifest.json`, `background.js`, `content.js`, `popup.js`, native host `.json`s |
-| **Firefox Extension (MV3 `v1.10.7`)** | [`browser-extensions/Mozilla-Firefox/`](../browser-extensions/Mozilla-Firefox/) | `manifest.json`, `background.js`, `content.js`, `popup.js`, `com.cosmodownloader.downloader.firefox.json` |
+| **Chromium Extension (MV3 `v1.2.9`)** | [`browser-extensions/Chrome-Edge-Brave-Opera/`](../browser-extensions/Chrome-Edge-Brave-Opera/) | `manifest.json`, `background.js`, `content.js`, `popup.js`, native host `.json`s |
+| **Firefox Extension (MV3 `v1.10.8`)** | [`browser-extensions/Mozilla-Firefox/`](../browser-extensions/Mozilla-Firefox/) | `manifest.json`, `background.js`, `content.js`, `popup.js`, `com.cosmodownloader.downloader.firefox.json` |
 | **Inno Setup Windows Installer** | [`installer/cosmodownloader.iss`](../installer/cosmodownloader.iss) | Inno Setup directives, registry entries, shortcuts, upgrade hooks |
 | **Release Build Automation** | [`installer/build-release.ps1`](../installer/build-release.ps1) | Cargo release build, Authenticode signing, portable zip & Inno packaging |
 | **Active Utility & Test Scripts** | [`scripts/`](../scripts/) | `clean-workspace.sh`, `deploy_binaries.ps1`, `sign.ps1`, `verify_signatures.ps1`, `sync-extensions.mjs`, `build_xpi.ps1`, `stress.ps1` |
@@ -109,13 +109,13 @@ cosmo_downloader/
 │   └── skills/                             # Workspace skills (copy-build-to-desktop, m3-design, m3-expressive, repo-sync-and-release)
 ├── .agents                                 # Symlink to .agent/
 ├── .github/workflows/release.yml           # CI release build, Authenticode signing & verification
-├── Cargo.toml                              # Workspace root (v1.2.8)
+├── Cargo.toml                              # Workspace root (v1.2.9)
 ├── Cargo.lock                              # Dependency lockfile
-├── package.json                            # Node/Playwright test & Stylelint scripts (v1.2.8)
+├── package.json                            # Node/Playwright test & Stylelint scripts (v1.2.9)
 ├── LICENSE                                 # MIT License
-├── README.md                               # User-facing documentation (v1.2.8)
+├── README.md                               # User-facing documentation (v1.2.9)
 ├── CHANGELOG.md                            # Release history
-├── RELEASE_NOTES.md                        # Current release notes (v1.2.8)
+├── RELEASE_NOTES.md                        # Current release notes (v1.2.9)
 ├── icon.ico                                # Main application icon (multi-resolution Windows ICO)
 ├── assets/                                 # Canonical SVG & PNG logo source assets
 ├── ffmpeg.exe                              # Bundled ffmpeg binary (gitignored)
@@ -128,7 +128,7 @@ cosmo_downloader/
 │   │   └── src/
 │   │       ├── main.rs / lib.rs / app.rs   # Binary entry, bridge quit helper & CosmoDownloaderApp
 │   │       ├── components/                 # download_table, empty_state, menu_bar, nav_rail, status_bar, title_bar, toolbar
-│   │       ├── dialogs/                    # add_download, download_window, settings
+│       │   ├── dialogs/                    # add_download, download_window, schedule, settings
 │   │       ├── icons/                      # Vector icon helpers
 │   │       ├── platform/                   # windows, unix, tray, logger, watchdog
 │   │       ├── theme/                      # colors, shapes, visuals configuration
@@ -136,7 +136,7 @@ cosmo_downloader/
 │   │
 │   ├── core/                               # Core engine library (rustget_core)
 │   │   ├── Cargo.toml
-│   │   ├── tests/                          # audit_tests, formats_lookup_test, integration_tests, pause_resume_cancel_test, unicode_test
+│   │   ├── tests/                          # audit_tests, formats_lookup_test, integration_tests, pause_resume_cancel_test, per_file_scheduler_test, unicode_test
 │   │   └── src/                            # category, checksum, clipboard, db, downloader, error, lib, probe, queue, rate_limiter, segment, server, speed, state, torrent, youtube
 │   │
 │   ├── native-host/                        # Browser Native Messaging Host (cosmodownloader-host.exe)
@@ -148,15 +148,15 @@ cosmo_downloader/
 │       └── src/                            # main.rs, lib.rs
 │
 ├── browser-extensions/
-│   ├── Chrome-Edge-Brave-Opera/            # Chromium Manifest V3 extension (v1.2.8) + Chrome/Edge/Firefox native manifests
-│   └── Mozilla-Firefox/                    # Firefox Manifest V3 extension (v1.10.7) + Firefox native manifest
+│   ├── Chrome-Edge-Brave-Opera/            # Chromium Manifest V3 extension (v1.2.9) + Chrome/Edge/Firefox native manifests
+│   └── Mozilla-Firefox/                    # Firefox Manifest V3 extension (v1.10.8) + Firefox native manifest
 │
 ├── docs/
 │   ├── TEST_CHECKLIST.md                   # Manual & automated Windows QA checklist
 │   └── window-rules.md                     # Invisible host & show_main_window gate contract
 │
 ├── installer/
-│   ├── cosmodownloader.iss                 # Inno Setup script (v1.2.8)
+│   ├── cosmodownloader.iss                 # Inno Setup script (v1.2.9)
 │   ├── build-release.ps1                   # Automated release build, sign & packaging script
 │   └── icon.ico                            # Installer wizard icon
 │
@@ -171,7 +171,7 @@ cosmo_downloader/
 │   └── sync-extensions.mjs                 # Syncs shared JS/HTML/CSS to Mozilla-Firefox
 │
 ├── tests/                                  # Node/Playwright extension tests & windows_smoke.ps1
-└── dist/                                   # Latest v1.2.8 / Firefox v1.10.7 release artifacts
+└── dist/                                   # Latest v1.2.9 / Firefox v1.10.8 release artifacts
 ```
 
 ---

@@ -5,6 +5,15 @@ All notable changes to Cosmo Downloader will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.9] - 2026-12-01
+
+### Added
+- **Per-File Download Scheduler:** Added right-click `Schedule download...`, `Edit schedule...`, and `Cancel schedule` actions (single and multi-selection) backed by a dedicated SQLite `file_schedules` table, modal **Schedule download** dialog with persistent `12h | 24h` time format conversion, `Once | Daily` repeat, `Stop at` toggle with overnight rollover, `When finished` post-completion actions, missed-schedule startup reconciliation, and amber `Starts HH:MM` status indicators.
+- **Continuous Multi-Phase Progress & Control Serialization:** Added monotonic unified progress computation across `yt-dlp` video/audio phases and `ffmpeg` muxing, serialized last-click-wins `request_pause` / `request_resume` queue controls, and page title forwarding across browser extensions, `cosmodownloader-host.exe`, and `BridgeServer`.
+
+### Changed
+- **Simplified Options Navigation & Structured Installer Layout:** Removed the legacy global `Scheduler` tab from the Options window in favor of per-file scheduling, organized installer binaries/manifests under `bin\`, `resources\`, and `extensions\manifests\`, and synchronized the Chromium (`v1.2.9`) and Firefox (`v1.10.8`) extensions.
+
 ## [1.2.8] - 2026-11-23
 
 ### Added

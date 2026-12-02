@@ -1,4 +1,4 @@
-# Cosmo Downloader v1.2.8
+# Cosmo Downloader v1.2.9
 
 A fast, reliable multi-segment desktop download manager for **Windows 10 and Windows 11**, paired with browser extensions for Google Chrome, Microsoft Edge, Brave, Opera, and Mozilla Firefox.
 
@@ -6,7 +6,7 @@ A fast, reliable multi-segment desktop download manager for **Windows 10 and Win
 
 ## Key Features
 
-- **Steel Slate Light & Dark UI**: Clean desktop interface (`CosmoDownloader.exe`) with interactive category filter pills and live item badges (`All`, `Video`, `Music`, `Documents`, `Compressed`, `Programs`, `Others`), live search, sortable columns, segmented transfer progress bars, live speed HUD, direct **Open File** / **Open Folder** actions, and adaptive light/dark mode.
+- **Steel Slate Light & Dark UI**: Clean desktop interface (`CosmoDownloader.exe`) with interactive category filter pills and live item badges (`All`, `Video`, `Music`, `Documents`, `Compressed`, `Programs`, `Others`), per-file download scheduling (`12h` / `24h`, `Once` / `Daily`, overnight stop windows, and post-finish actions), live search, sortable columns, segmented transfer progress bars, live speed HUD, direct **Open File** / **Open Folder** actions, and adaptive light/dark mode.
 - **Multi-Segment & Single-Stream Resume Engine**: Parallel byte-range downloads (up to 32 connections), automatic metadata validation (`Content-Length` / `ETag` / `Last-Modified`), SHA-256 verification, global and per-task rate limits, HTTP/SOCKS proxy support, BitTorrent / `magnet:` support, collision-safe auto-renaming, and crash/restart recovery.
 - **Universal IDM-Style Video Sniffer & Muxer**:
   - Passive `webRequest` network sniffing in browser extensions for **HLS (`.m3u8`)**, **DASH (`.mpd`)**, and **direct video streams** (`.mp4`, `.webm`, `.m4v`, `.flv`, `.mov`) without blocking page loads.
@@ -18,20 +18,20 @@ A fast, reliable multi-segment desktop download manager for **Windows 10 and Win
   - Invisible host + on-demand dashboard architecture with system tray icon, single-instance mutex forwarding, and CLI (`cosmodownloader-cli.exe`).
   - Persistent SQLite history & settings (`%LOCALAPPDATA%\CosmoDownloader\CosmoDownloader\data\cosmodownloader.db`) and logs (`%LOCALAPPDATA%\CosmoDownloader\CosmoDownloader\logs\cosmodownloader.log`).
 - **Browser Extension Integration**:
-  - Unified Chromium Manifest V3 extension (`v1.2.8`) and Mozilla Firefox Manifest V3 extension (`v1.10.7` via AMO).
+  - Unified Chromium Manifest V3 extension (`v1.2.9`) and Mozilla Firefox Manifest V3 extension (`v1.10.8` via AMO).
   - Real-time loopback `/health` probing with a 3-state connection badge (`Connected`, `App Closed`, `Host Missing`), 1-click desktop app launch via Native Messaging (`cosmodownloader-host.exe`), configurable extension/size/domain filters, and safe browser download fallback if the desktop app is unavailable.
 
 ---
 
 ## Windows Installation & In-Place Upgrades
 
-1. Download and run **`CosmoDownloader-Setup-v1.2.8.exe`** (built from [`installer/cosmodownloader.iss`](installer/cosmodownloader.iss) via Inno Setup 6), or run the standalone **`CosmoDownloader.exe`** / portable **`CosmoDownloader-v1.2.8-windows-x64.zip`** in [`dist/`](dist/).
+1. Download and run **`CosmoDownloader-Setup-v1.2.9.exe`** (built from [`installer/cosmodownloader.iss`](installer/cosmodownloader.iss) via Inno Setup 6), or run the standalone **`CosmoDownloader.exe`** / portable **`CosmoDownloader-v1.2.9-windows-x64.zip`** in [`dist/`](dist/).
 2. Upgrading over a running installation:
    - Setup detects running Cosmo Downloader processes, sends `--quit` for a clean queue flush (with a 5s wait and `taskkill` fallback), backs up the SQLite database, installs cleanly, and automatically relaunches Cosmo Downloader if it was running prior to the update.
    - User database, queue state, and settings in `%LOCALAPPDATA%\CosmoDownloader` are preserved automatically.
 3. Silent install / update:
    ```cmd
-   CosmoDownloader-Setup-v1.2.8.exe /VERYSILENT /NORESTART
+   CosmoDownloader-Setup-v1.2.9.exe /VERYSILENT /NORESTART
    ```
 
 ---
@@ -40,11 +40,11 @@ A fast, reliable multi-segment desktop download manager for **Windows 10 and Win
 
 Extension source folders live in [`browser-extensions/`](browser-extensions/):
 
-- **Chrome / Brave / Microsoft Edge / Opera (`v1.2.8`)**:
+- **Chrome / Brave / Microsoft Edge / Opera (`v1.2.9`)**:
   1. Open `chrome://extensions`, `brave://extensions`, `edge://extensions`, or `opera://extensions`.
-  2. Enable **Developer mode**, click **Load unpacked**, and select [`browser-extensions/Chrome-Edge-Brave-Opera`](browser-extensions/Chrome-Edge-Brave-Opera) (or extract `CosmoDownloader-Chrome-Edge-Brave-Opera-Extension-v1.2.8.zip`).
+  2. Enable **Developer mode**, click **Load unpacked**, and select [`browser-extensions/Chrome-Edge-Brave-Opera`](browser-extensions/Chrome-Edge-Brave-Opera) (or extract `CosmoDownloader-Chrome-Edge-Brave-Opera-Extension-v1.2.9.zip`).
   3. The manifest public key pins extension ID `lbifcbhmdjlhmcfipfdodbdljmcbdanf` across unpacked installs so the installed native messaging host matches automatically.
-- **Mozilla Firefox (`v1.10.7`, Manifest V3)**:
+- **Mozilla Firefox (`v1.10.8`, Manifest V3)**:
   1. Install from Mozilla Add-ons (AMO), or for local testing open `about:debugging#/runtime/this-firefox`.
   2. Click **Load Temporary Add-on...** and select [`browser-extensions/Mozilla-Firefox/manifest.json`](browser-extensions/Mozilla-Firefox/manifest.json).
 
@@ -60,13 +60,13 @@ cosmo_downloader/
 │   ├── cli/                # cosmodownloader-cli.exe CLI utility
 │   └── native-host/        # cosmodownloader-host.exe browser native messaging bridge
 ├── browser-extensions/
-│   ├── Chrome-Edge-Brave-Opera/   # Unified Chromium Manifest V3 extension (v1.2.8)
-│   └── Mozilla-Firefox/           # Firefox Manifest V3 extension (v1.10.7)
+│   ├── Chrome-Edge-Brave-Opera/   # Unified Chromium Manifest V3 extension (v1.2.9)
+│   └── Mozilla-Firefox/           # Firefox Manifest V3 extension (v1.10.8)
 ├── installer/              # Inno Setup script (cosmodownloader.iss) & release packager (build-release.ps1)
 ├── scripts/                # Deployment, signing, extension sync, XPI packaging & stress scripts
 ├── tests/                  # Playwright & Node extension test suite + Windows smoke test
 ├── docs/                   # QA checklist & window architecture contract
-├── dist/                   # Latest compiled v1.2.8 release artifacts
+├── dist/                   # Latest compiled v1.2.9 release artifacts
 ├── CHANGELOG.md
 ├── RELEASE_NOTES.md
 └── LICENSE
