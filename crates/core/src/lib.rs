@@ -15,14 +15,19 @@ pub mod torrent;
 pub mod youtube;
 
 // Re-exports for convenient top-level access
-pub use category::{categorize, Category, CategoryFilter};
+pub use category::{categorize, is_onedrive_path, windows_downloads_dir, Category, CategoryFilter};
 pub use checksum::{compute_sha256, verify_sha256};
 pub use clipboard::ClipboardMonitor;
-pub use db::{Database, DownloadRecord};
-pub use downloader::{DownloadOptions, DownloadProgress, DownloadStatus, Downloader};
+pub use db::{Database, DownloadRecord, FileSchedule, ScheduleRepeat};
+pub use downloader::{DownloadOptions, DownloadProgress, DownloadStatus, Downloader, StreamPhase};
 pub use error::{DownloadError, Result};
-pub use probe::{extract_filename, probe_url, resolve_unique_path, sanitize_filename, FileInfo};
-pub use queue::{QueueEvent, QueueManager};
+pub use probe::{
+    extract_filename, parse_content_disposition, probe_url, resolve_filename_from_sources,
+    resolve_filename_with_title, resolve_unique_path, sanitize_filename, FileInfo,
+};
+pub use queue::{
+    compute_next_occurrence_after, FileScheduleParams, QueueEvent, QueueManager, SchedulerConfig,
+};
 pub use rate_limiter::TokenBucketRateLimiter;
 pub use segment::{calculate_segments, Segment};
 pub use server::{BridgeServer, ExtensionDownloadRequest, spawn_on_demand_popup, get_or_create_bridge_token};

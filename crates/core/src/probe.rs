@@ -62,6 +62,8 @@ pub struct FileInfo {
     pub last_modified: Option<String>,
     /// Best filename determined from Content-Disposition, URL path, or default.
     pub suggested_filename: String,
+    /// Whether `suggested_filename` came explicitly from a `Content-Disposition` header.
+    pub from_content_disposition: bool,
     /// MIME type if reported.
     pub mime_type: Option<String>,
 }
@@ -110,17 +112,35 @@ pub async fn probe_url(client: &Client, url: &Url, custom_headers: &HeaderMap) -
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
 
-            let suggested_filename = extract_filename(headers, &final_url);
+            let (suggested_filename, from_content_disposition) =
+                resolve_filename_from_sources(headers, &final_url, None);
 
-            Ok(FileInfo {
+            let head_info = FileInfo {
                 url: final_url,
                 content_length,
                 accepts_ranges,
                 etag,
                 last_modified,
                 suggested_filename,
+                from_content_disposition,
                 mime_type,
-            })
+            };
+
+            // If HEAD gave neither Content-Disposition nor a URL filename (fell back to "download.<ext>"),
+            // try a lightweight Range GET 0-0 in case the server only attaches Content-Disposition on GET.
+            if !head_info.from_content_disposition && head_info.suggested_filename.starts_with("download.") {
+                match probe_via_range_get(client, url, custom_headers).await {
+                    Ok(mut range_info) => {
+                        if range_info.content_length.is_none() {
+                            range_info.content_length = head_info.content_length;
+                        }
+                        Ok(range_info)
+                    }
+                    Err(_) => Ok(head_info),
+                }
+            } else {
+                Ok(head_info)
+            }
         }
         Ok(resp) if resp.status().as_u16() == 405 || resp.status().as_u16() == 403 || resp.status().as_u16() == 501 => {
             debug!("HEAD returned {}, falling back to Range GET 0-0", resp.status());
@@ -226,7 +246,8 @@ async fn probe_via_range_get(client: &Client, url: &Url, custom_headers: &Header
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
 
-    let suggested_filename = extract_filename(resp_headers, &final_url);
+    let (suggested_filename, from_content_disposition) =
+        resolve_filename_from_sources(resp_headers, &final_url, None);
 
     Ok(FileInfo {
         url: final_url,
@@ -235,70 +256,190 @@ async fn probe_via_range_get(client: &Client, url: &Url, custom_headers: &Header
         etag,
         last_modified,
         suggested_filename,
+        from_content_disposition,
         mime_type,
     })
 }
 
-/// Extracts a clean, sanitized filename from Content-Disposition or the URL path.
-/// Uses the MIME type from the Content-Type header to infer the correct extension
-/// when the filename extracted from the URL has no extension.
-pub fn extract_filename(headers: &HeaderMap, url: &Url) -> String {
-    // Extract MIME type early so we can use it as a fallback for extension detection.
+/// Resolves a sanitized filename in strict priority order:
+/// 1. `Content-Disposition` (`filename*` first, then `filename`)
+/// 2. The final URL after redirects (`url`)
+/// 3. The page title for streaming links (`page_title` or cached streaming title)
+/// 4. `"download"` + extension (from `Content-Type`) as the last choice.
+///
+/// Returns `(filename, from_content_disposition)`.
+pub fn resolve_filename_from_sources(
+    headers: &HeaderMap,
+    url: &Url,
+    page_title: Option<&str>,
+) -> (String, bool) {
     let mime_type = headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or(s).trim().to_lowercase());
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase());
 
-    // 0. Detect YouTube and streaming platform URLs directly
-    let url_str = url.as_str().to_ascii_lowercase();
-    if url_str.contains("youtube.com/") || url_str.contains("youtu.be/") || url_str.contains("vimeo.com/") {
-        if let Some(v_id) = url.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.to_string()) {
-            if !v_id.is_empty() {
-                return format!("YouTube_{}.mp4", sanitize_filename(&v_id));
-            }
-        }
-        return "YouTube_Video.mp4".to_string();
-    }
-
-    // 1. Try Content-Disposition
+    // 1. Content-Disposition (filename* first, then filename)
     if let Some(disp) = headers.get(CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()) {
         if let Some(name) = parse_content_disposition(disp) {
-            let sanitized = sanitize_filename(&name);
-            if !sanitized.is_empty() {
-                return sanitized;
+            let mut sanitized = sanitize_filename(&name);
+            if !sanitized.is_empty() && !(sanitized == "download.bin" && !name.to_ascii_lowercase().contains("download")) {
+                if !sanitized.contains('.') {
+                    let ext = mime_to_extension(mime_type.as_deref());
+                    if ext != "bin" {
+                        sanitized = format!("{}.{}", sanitized, ext);
+                    }
+                }
+                return (sanitized, true);
             }
         }
     }
 
-    // 2. Try URL path
+    let is_stream = crate::youtube::is_streaming_site(url.as_str());
+
+    // 2. Final URL after redirects
     if let Some(segments) = url.path_segments() {
         for seg in segments.rev() {
+            if seg.trim().is_empty() || seg == "." || seg == ".." {
+                continue;
+            }
             let decoded = percent_decode_str(seg).decode_utf8_lossy().to_string();
             let sanitized = sanitize_filename(&decoded);
-            if !sanitized.is_empty() && sanitized != "." && sanitized != ".." {
-                // Skip generic URL path segments that aren't real filenames
-                let lower = sanitized.to_ascii_lowercase();
-                if lower == "watch" || lower == "video" || lower == "view"
-                    || lower == "download" || lower == "export" || lower == "uc"
-                    || lower == "file" || lower == "d" || lower == "open"
-                {
-                    continue;
-                }
+            if sanitized.is_empty()
+                || sanitized == "."
+                || sanitized == ".."
+                || (sanitized == "download.bin" && !decoded.eq_ignore_ascii_case("download.bin"))
+            {
+                continue;
+            }
 
-                if sanitized.contains('.') {
-                    return sanitized;
-                }
+            let lower = sanitized.to_ascii_lowercase();
+            // Skip generic URL path segments that aren't real filenames
+            if matches!(
+                lower.as_str(),
+                "watch"
+                    | "video"
+                    | "view"
+                    | "download"
+                    | "downloads"
+                    | "export"
+                    | "uc"
+                    | "file"
+                    | "files"
+                    | "d"
+                    | "open"
+                    | "stream"
+                    | "play"
+                    | "embed"
+                    | "shorts"
+                    | "live"
+                    | "get"
+                    | "fetch"
+                    | "api"
+                    | "content"
+                    | "resource"
+                    | "response-headers"
+            ) {
+                continue;
+            }
 
-                // No extension in URL segment — infer from MIME type
+            // Skip server-side script endpoints so they don't override page title or MIME fallback
+            if lower.ends_with(".php")
+                || lower.ends_with(".asp")
+                || lower.ends_with(".aspx")
+                || lower.ends_with(".jsp")
+                || lower.ends_with(".cgi")
+            {
+                continue;
+            }
+
+            if is_stream {
+                // For streaming platforms, URL path segments like /shorts/<id> or youtu.be/<id>
+                // are video IDs rather than filenames unless they carry an explicit media extension.
+                let media_ext = Path::new(&lower)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| {
+                        matches!(
+                            e,
+                            "mp4" | "mkv" | "webm" | "mov" | "avi" | "flv" | "ts" | "m4v"
+                                | "mp3" | "m4a" | "ogg" | "opus" | "wav" | "flac" | "aac"
+                        )
+                    })
+                    .unwrap_or(false);
+                if media_ext {
+                    return (sanitized, false);
+                }
+                continue;
+            }
+
+            if sanitized.contains('.') {
+                return (sanitized, false);
+            }
+
+            // No extension in URL segment: append extension from Content-Type if server supplied one
+            if mime_type.is_some() {
                 let ext = mime_to_extension(mime_type.as_deref());
-                return format!("{}.{}", sanitized, ext);
+                return (format!("{}.{}", sanitized, ext), false);
+            }
+            return (sanitized, false);
+        }
+    }
+
+    // 3. Page title for streaming links
+    if is_stream {
+        let resolved_title = page_title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                crate::youtube::get_cached_video_formats(url.as_str())
+                    .map(|c| c.title)
+                    .filter(|t| !t.trim().is_empty() && t != "YouTube_Video")
+            });
+
+        if let Some(raw_title) = resolved_title {
+            let cleaned = crate::youtube::clean_video_title(&raw_title);
+            if !cleaned.is_empty() && cleaned != "YouTube_Video" {
+                let stem = sanitize_filename(&cleaned);
+                if !stem.is_empty() && stem != "download.bin" {
+                    let ext = match mime_type.as_deref() {
+                        Some(m) if m.starts_with("audio/") => mime_to_extension(Some(m)),
+                        Some(m) if m.starts_with("video/") => mime_to_extension(Some(m)),
+                        _ => "mp4",
+                    };
+                    if stem.to_ascii_lowercase().ends_with(&format!(".{}", ext)) {
+                        return (stem, false);
+                    }
+                    return (format!("{}.{}", stem, ext), false);
+                }
             }
         }
     }
 
-    // 3. Fallback: use MIME-based extension for the default filename
-    let ext = mime_to_extension(mime_type.as_deref());
-    format!("download.{}", ext)
+    // 4. Last choice: "download" + extension (from Content-Type)
+    let ext = if mime_type.is_some() {
+        mime_to_extension(mime_type.as_deref())
+    } else if is_stream {
+        "mp4"
+    } else {
+        "bin"
+    };
+    (format!("download.{}", ext), false)
+}
+
+/// Resolves a filename using headers, final URL, and optional streaming page title.
+pub fn resolve_filename_with_title(
+    headers: &HeaderMap,
+    url: &Url,
+    page_title: Option<&str>,
+) -> String {
+    resolve_filename_from_sources(headers, url, page_title).0
+}
+
+/// Extracts a clean, sanitized filename from Content-Disposition or the URL path.
+/// Uses `"download"` + extension (from `Content-Type`) only as the last choice.
+pub fn extract_filename(headers: &HeaderMap, url: &Url) -> String {
+    resolve_filename_from_sources(headers, url, None).0
 }
 
 /// Maps a MIME type string to a file extension.
@@ -330,8 +471,11 @@ pub fn mime_to_extension(mime: Option<&str>) -> &'static str {
         Some("audio/aac") => "aac",
         Some("audio/mp4") => "m4a",
         Some("audio/webm") => "weba",
-        // Documents
+        // Documents & Archives
         Some("application/pdf") => "pdf",
+        Some("application/epub+zip") => "epub",
+        Some("application/vnd.oasis.opendocument.text") => "odt",
+        Some("text/csv") | Some("application/csv") => "csv",
         Some("application/zip") => "zip",
         Some("application/x-7z-compressed") => "7z",
         Some("application/x-rar-compressed") | Some("application/vnd.rar") => "rar",
@@ -347,6 +491,8 @@ pub fn mime_to_extension(mime: Option<&str>) -> &'static str {
         Some("text/javascript") | Some("application/javascript") => "js",
         Some("application/x-iso9660-image") => "iso",
         Some("application/vnd.microsoft.portable-executable") | Some("application/x-msdownload") => "exe",
+        Some("application/x-msi") | Some("application/x-ole-storage") => "msi",
+        Some("application/msix") => "msix",
         Some("application/vnd.debian.binary-package") | Some("application/x-deb") => "deb",
         Some("application/x-rpm") => "rpm",
         Some("application/x-apple-diskimage") => "dmg",
@@ -357,6 +503,7 @@ pub fn mime_to_extension(mime: Option<&str>) -> &'static str {
         Some("application/vnd.openxmlformats-officedocument.presentationml.presentation") => "pptx",
         Some("application/msword") => "doc",
         Some("application/vnd.ms-excel") => "xls",
+        Some("application/vnd.ms-powerpoint") => "ppt",
         // Fallback
         Some(s) if s.starts_with("image/") => "bin",
         Some(s) if s.starts_with("video/") => "mp4",
@@ -365,37 +512,90 @@ pub fn mime_to_extension(mime: Option<&str>) -> &'static str {
     }
 }
 
-/// Parses RFC 6266 / RFC 5987 Content-Disposition header (case-insensitive parameter names).
-fn parse_content_disposition(header: &str) -> Option<String> {
-    // Look for filename*=UTF-8''encoded_name
-    for part in header.split(';') {
-        let trimmed = part.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("filename*=") {
-            let val = trimmed["filename*=".len()..].trim().trim_matches('"');
-            let lower_val = val.to_ascii_lowercase();
-            if lower_val.starts_with("utf-8''") {
-                let encoded = &val["utf-8''".len()..];
-                if let Ok(decoded) = percent_decode_str(encoded).decode_utf8() {
-                    let leaf = decoded.rsplit(['/', '\\']).next().unwrap_or(&decoded);
-                    if !leaf.trim().is_empty() {
-                        return Some(leaf.to_string());
-                    }
+/// Splits a semicolon-delimited header while keeping quoted strings intact.
+fn split_header_params(header: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in header.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == ';' && !in_quotes {
+            parts.push(&header[start..idx]);
+            start = idx + 1;
+        }
+    }
+    if start <= header.len() {
+        parts.push(&header[start..]);
+    }
+    parts
+}
+
+/// Parses RFC 6266 / RFC 5987 Content-Disposition header (`filename*` always takes priority over `filename`).
+pub fn parse_content_disposition(header: &str) -> Option<String> {
+    let params = split_header_params(header);
+
+    // 1. Prefer filename*= (RFC 5987 / RFC 6266)
+    for part in &params {
+        let Some((raw_key, raw_val)) = part.split_once('=') else {
+            continue;
+        };
+        if !raw_key.trim().eq_ignore_ascii_case("filename*") {
+            continue;
+        }
+        let val = raw_val.trim().trim_matches('"').trim();
+        let decoded_str = if let Some((charset, rest)) = val.split_once('\'') {
+            if let Some((_lang, encoded)) = rest.split_once('\'') {
+                let cs = charset.trim().to_ascii_lowercase();
+                if cs == "iso-8859-1" || cs == "latin1" {
+                    percent_decode_str(encoded)
+                        .map(|b| b as char)
+                        .collect::<String>()
+                } else {
+                    percent_decode_str(encoded).decode_utf8_lossy().into_owned()
                 }
+            } else {
+                percent_decode_str(val).decode_utf8_lossy().into_owned()
             }
+        } else {
+            percent_decode_str(val).decode_utf8_lossy().into_owned()
+        };
+
+        let leaf = decoded_str.rsplit(['/', '\\']).next().unwrap_or(&decoded_str).trim();
+        if !leaf.is_empty() {
+            return Some(leaf.to_string());
         }
     }
 
-    // Look for filename="name" or filename=name
-    for part in header.split(';') {
-        let trimmed = part.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("filename=") {
-            let val = trimmed["filename=".len()..].trim().trim_matches('"').trim();
-            let leaf = val.rsplit(['/', '\\']).next().unwrap_or(val).trim();
-            if !leaf.is_empty() {
-                return Some(leaf.to_string());
-            }
+    // 2. Fallback to filename=
+    for part in &params {
+        let Some((raw_key, raw_val)) = part.split_once('=') else {
+            continue;
+        };
+        if !raw_key.trim().eq_ignore_ascii_case("filename") {
+            continue;
+        }
+        let mut val = raw_val.trim();
+        let unescaped = if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+            val[1..val.len() - 1].replace("\\\"", "\"")
+        } else {
+            val = val.trim_matches('\'');
+            val.to_string()
+        };
+        let leaf = unescaped.rsplit(['/', '\\']).next().unwrap_or(&unescaped).trim();
+        if !leaf.is_empty() {
+            return Some(leaf.to_string());
         }
     }
 
@@ -632,6 +832,57 @@ mod tests {
         assert_eq!(
             parse_content_disposition(header),
             Some("my test file.pdf".to_string())
+        );
+
+        // filename* must take priority over filename regardless of parameter order
+        let both = "attachment; filename=\"fallback_ascii.pdf\"; filename*=UTF-8''preferred%20unicode%20%E2%9C%93.pdf";
+        assert_eq!(
+            parse_content_disposition(both),
+            Some("preferred unicode ✓.pdf".to_string())
+        );
+    }
+
+    #[test]
+    fn test_filename_resolution_order() {
+        // 1. Content-Disposition (filename* first) beats URL and page title
+        let url = Url::parse("https://example.com/files/url_name.zip").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_DISPOSITION,
+            "attachment; filename=\"plain.zip\"; filename*=UTF-8''disposition_star.zip"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            resolve_filename_with_title(&headers, &url, Some("Ignored Title")),
+            "disposition_star.zip"
+        );
+
+        // 2. Final URL after redirects when no Content-Disposition
+        let empty_headers = HeaderMap::new();
+        assert_eq!(
+            resolve_filename_with_title(&empty_headers, &url, Some("Ignored Title")),
+            "url_name.zip"
+        );
+
+        // 3. Page title for streaming links when no Content-Disposition or media filename in URL
+        let stream_url = Url::parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
+        assert_eq!(
+            resolve_filename_with_title(&empty_headers, &stream_url, Some("My Lecture Title - YouTube")),
+            "My Lecture Title.mp4"
+        );
+
+        // 4. Last choice: "download" + extension from Content-Type
+        let generic_url = Url::parse("https://example.com/download?id=99").unwrap();
+        let mut pdf_headers = HeaderMap::new();
+        pdf_headers.insert(CONTENT_TYPE, "application/pdf; charset=utf-8".parse().unwrap());
+        assert_eq!(
+            resolve_filename_with_title(&pdf_headers, &generic_url, None),
+            "download.pdf"
+        );
+        assert_eq!(
+            resolve_filename_with_title(&empty_headers, &stream_url, None),
+            "download.mp4"
         );
     }
 

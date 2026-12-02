@@ -301,7 +301,13 @@ pub async fn run() -> Result<()> {
                     QueueEvent::StatusChanged { id, status } => println!("[*] Task {} is now {}", &id[..8], status),
                     QueueEvent::TaskCompleted(id) => println!("[✓] Task {} finished successfully!", &id[..8]),
                     QueueEvent::TaskFailed { id, error } => println!("[✗] Task {} failed: {}", &id[..8], error),
-                    QueueEvent::Progress { .. } => {}
+                    QueueEvent::Progress { .. } | QueueEvent::ScheduleUpdated { .. } => {}
+                    QueueEvent::QueueFinished { action } => {
+                        println!("[✓] Queue finished (action: {})", action);
+                        if action == "exit" {
+                            break;
+                        }
+                    }
                 }
             }
 

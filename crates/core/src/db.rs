@@ -34,6 +34,47 @@ pub struct DownloadRecord {
     pub updated_at: String,
 }
 
+/// Repeat mode for a per-file download schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScheduleRepeat {
+    #[default]
+    Once,
+    Daily,
+}
+
+impl ScheduleRepeat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Daily => "daily",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("daily") {
+            Self::Daily
+        } else {
+            Self::Once
+        }
+    }
+}
+
+/// Persisted per-file schedule in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSchedule {
+    pub download_id: String,
+    pub start_hour: u8,
+    pub start_minute: u8,
+    pub repeat: ScheduleRepeat,
+    pub stop_enabled: bool,
+    pub stop_hour: u8,
+    pub stop_minute: u8,
+    pub on_complete_action: String,
+    pub next_start_at: Option<String>,
+    pub active_stop_at: Option<String>,
+    pub is_active_window: bool,
+}
+
 /// Thread-safe SQLite database manager.
 #[derive(Clone)]
 pub struct Database {
@@ -145,6 +186,20 @@ impl Database {
             INSERT OR IGNORE INTO settings (key, value) VALUES ('global_speed_limit_bps', '0');
             INSERT OR IGNORE INTO settings (key, value) VALUES ('clipboard_monitor_enabled', 'true');
             INSERT OR IGNORE INTO settings (key, value) VALUES ('minimize_to_tray_enabled', 'true');
+
+            CREATE TABLE IF NOT EXISTS file_schedules (
+                download_id TEXT PRIMARY KEY,
+                start_hour INTEGER NOT NULL,
+                start_minute INTEGER NOT NULL,
+                repeat_mode TEXT NOT NULL DEFAULT 'once',
+                stop_enabled INTEGER NOT NULL DEFAULT 1,
+                stop_hour INTEGER NOT NULL DEFAULT 6,
+                stop_minute INTEGER NOT NULL DEFAULT 0,
+                on_complete_action TEXT NOT NULL DEFAULT 'none',
+                next_start_at TEXT,
+                active_stop_at TEXT,
+                is_active_window INTEGER NOT NULL DEFAULT 0
+            );
             "#,
         )
         .map_err(|e| DownloadError::StateCorrupted(format!("Migration failed: {}", e)))?;
@@ -221,9 +276,19 @@ impl Database {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
+        let detected_cat = if !fname.is_empty() {
+            let c = crate::category::Category::detect_from_filename(fname);
+            if c != crate::category::Category::Other {
+                c.name()
+            } else {
+                ""
+            }
+        } else {
+            ""
+        };
         conn.execute(
-            "UPDATE downloads SET target_path = ?1, filename = CASE WHEN ?2 != '' THEN ?2 ELSE filename END, updated_at = ?3 WHERE id = ?4",
-            params![target_path, fname, now, id],
+            "UPDATE downloads SET target_path = ?1, filename = CASE WHEN ?2 != '' THEN ?2 ELSE filename END, category = CASE WHEN (category = 'General' OR category = 'Other') AND ?3 != '' THEN ?3 ELSE category END, updated_at = ?4 WHERE id = ?5",
+            params![target_path, fname, detected_cat, now, id],
         )
         .map_err(|e| DownloadError::StateCorrupted(e.to_string()))?;
         Ok(())
@@ -370,10 +435,143 @@ impl Database {
         Ok(records)
     }
 
-    /// Delete a download record.
+    /// Delete a download record (and any associated per-file schedule).
     pub async fn delete_download(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().map_err(|_| DownloadError::StateCorrupted("Mutex poisoned".to_string()))?;
+        let _ = conn.execute("DELETE FROM file_schedules WHERE download_id = ?1", params![id]);
         conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])
+            .map_err(|e| DownloadError::StateCorrupted(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Insert or replace a per-file schedule.
+    pub async fn upsert_file_schedule(&self, sched: &FileSchedule) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| DownloadError::StateCorrupted("Mutex poisoned".to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO file_schedules (
+                download_id, start_hour, start_minute, repeat_mode,
+                stop_enabled, stop_hour, stop_minute, on_complete_action,
+                next_start_at, active_stop_at, is_active_window
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(download_id) DO UPDATE SET
+                start_hour = excluded.start_hour,
+                start_minute = excluded.start_minute,
+                repeat_mode = excluded.repeat_mode,
+                stop_enabled = excluded.stop_enabled,
+                stop_hour = excluded.stop_hour,
+                stop_minute = excluded.stop_minute,
+                on_complete_action = excluded.on_complete_action,
+                next_start_at = excluded.next_start_at,
+                active_stop_at = excluded.active_stop_at,
+                is_active_window = excluded.is_active_window
+            "#,
+            params![
+                sched.download_id,
+                sched.start_hour as i64,
+                sched.start_minute as i64,
+                sched.repeat.as_str(),
+                if sched.stop_enabled { 1i64 } else { 0i64 },
+                sched.stop_hour as i64,
+                sched.stop_minute as i64,
+                sched.on_complete_action,
+                sched.next_start_at,
+                sched.active_stop_at,
+                if sched.is_active_window { 1i64 } else { 0i64 },
+            ],
+        )
+        .map_err(|e| DownloadError::StateCorrupted(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Fetch a single per-file schedule by download ID.
+    pub async fn get_file_schedule(&self, download_id: &str) -> Result<Option<FileSchedule>> {
+        let conn = self.conn.lock().map_err(|_| DownloadError::StateCorrupted("Mutex poisoned".to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT download_id, start_hour, start_minute, repeat_mode,
+                       stop_enabled, stop_hour, stop_minute, on_complete_action,
+                       next_start_at, active_stop_at, is_active_window
+                FROM file_schedules WHERE download_id = ?1
+                "#,
+            )
+            .map_err(|e| DownloadError::StateCorrupted(e.to_string()))?;
+
+        let sched = stmt
+            .query_row(params![download_id], |row| {
+                let sh: i64 = row.get(1)?;
+                let sm: i64 = row.get(2)?;
+                let rep: String = row.get(3)?;
+                let stop_en: i64 = row.get(4)?;
+                let eh: i64 = row.get(5)?;
+                let em: i64 = row.get(6)?;
+                let act_win: i64 = row.get(10)?;
+                Ok(FileSchedule {
+                    download_id: row.get(0)?,
+                    start_hour: (sh.clamp(0, 23)) as u8,
+                    start_minute: (sm.clamp(0, 59)) as u8,
+                    repeat: ScheduleRepeat::from_db_str(&rep),
+                    stop_enabled: stop_en != 0,
+                    stop_hour: (eh.clamp(0, 23)) as u8,
+                    stop_minute: (em.clamp(0, 59)) as u8,
+                    on_complete_action: row.get(7)?,
+                    next_start_at: row.get(8)?,
+                    active_stop_at: row.get(9)?,
+                    is_active_window: act_win != 0,
+                })
+            })
+            .optional()
+            .map_err(|e| DownloadError::StateCorrupted(e.to_string()))?;
+        Ok(sched)
+    }
+
+    /// List all persisted per-file schedules.
+    pub async fn list_file_schedules(&self) -> Result<Vec<FileSchedule>> {
+        let conn = self.conn.lock().map_err(|_| DownloadError::StateCorrupted("Mutex poisoned".to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT download_id, start_hour, start_minute, repeat_mode,
+                       stop_enabled, stop_hour, stop_minute, on_complete_action,
+                       next_start_at, active_stop_at, is_active_window
+                FROM file_schedules
+                "#,
+            )
+            .map_err(|e| DownloadError::StateCorrupted(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let sh: i64 = row.get(1)?;
+                let sm: i64 = row.get(2)?;
+                let rep: String = row.get(3)?;
+                let stop_en: i64 = row.get(4)?;
+                let eh: i64 = row.get(5)?;
+                let em: i64 = row.get(6)?;
+                let act_win: i64 = row.get(10)?;
+                Ok(FileSchedule {
+                    download_id: row.get(0)?,
+                    start_hour: (sh.clamp(0, 23)) as u8,
+                    start_minute: (sm.clamp(0, 59)) as u8,
+                    repeat: ScheduleRepeat::from_db_str(&rep),
+                    stop_enabled: stop_en != 0,
+                    stop_hour: (eh.clamp(0, 23)) as u8,
+                    stop_minute: (em.clamp(0, 59)) as u8,
+                    on_complete_action: row.get(7)?,
+                    next_start_at: row.get(8)?,
+                    active_stop_at: row.get(9)?,
+                    is_active_window: act_win != 0,
+                })
+            })
+            .map_err(|e| DownloadError::StateCorrupted(e.to_string()))?;
+
+        Ok(rows.filter_map(std::result::Result::ok).collect())
+    }
+
+    /// Delete a per-file schedule by download ID.
+    pub async fn delete_file_schedule(&self, download_id: &str) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| DownloadError::StateCorrupted("Mutex poisoned".to_string()))?;
+        conn.execute("DELETE FROM file_schedules WHERE download_id = ?1", params![download_id])
             .map_err(|e| DownloadError::StateCorrupted(e.to_string()))?;
         Ok(())
     }

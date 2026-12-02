@@ -74,25 +74,80 @@ pub enum DownloadStatus {
     Failed(String),
 }
 
+/// Active sub-stream phase for multi-stream media jobs (e.g. separate video + audio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamPhase {
+    #[default]
+    Single,
+    Video,
+    Audio,
+}
+
 /// Progress update emitted to callers during download.
 #[derive(Debug, Clone)]
 pub struct DownloadProgress {
     pub status: DownloadStatus,
     pub total_bytes: Option<u64>,
     pub downloaded_bytes: u64,
+    /// Authoritative monotonic progress ratio (`0.0..=0.99` while in progress, `1.0` when `Completed`,
+    /// or `None` when total size is unknown).
+    pub progress_ratio: Option<f64>,
     pub speed_bps: f64,
     pub eta_seconds: Option<u64>,
     pub segments: Vec<Segment>,
     pub file_path: PathBuf,
+    pub stream_phase: StreamPhase,
+    pub stream_step: Option<(u8, u8)>,
+    pub stalled: bool,
 }
 
 impl DownloadProgress {
+    pub fn compute_ratio(status: &DownloadStatus, downloaded_bytes: u64, total_bytes: Option<u64>) -> Option<f64> {
+        if matches!(status, DownloadStatus::Completed) {
+            return Some(1.0);
+        }
+        match total_bytes {
+            Some(total) if total > 0 => {
+                Some(((downloaded_bytes as f64) / (total as f64)).clamp(0.0, 0.99))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn new_single(
+        status: DownloadStatus,
+        total_bytes: Option<u64>,
+        downloaded_bytes: u64,
+        speed_bps: f64,
+        eta_seconds: Option<u64>,
+        segments: Vec<Segment>,
+        file_path: PathBuf,
+    ) -> Self {
+        let progress_ratio = Self::compute_ratio(&status, downloaded_bytes, total_bytes);
+        Self {
+            status,
+            total_bytes,
+            downloaded_bytes,
+            progress_ratio,
+            speed_bps,
+            eta_seconds,
+            segments,
+            file_path,
+            stream_phase: StreamPhase::Single,
+            stream_step: None,
+            stalled: false,
+        }
+    }
+
     pub fn percent(&self) -> f64 {
+        if let Some(r) = self.progress_ratio {
+            return (r * 100.0).clamp(0.0, 100.0);
+        }
         match self.total_bytes {
             Some(total) if total > 0 => {
-                ((self.downloaded_bytes as f64) / (total as f64) * 100.0).clamp(0.0, 100.0)
+                let cap = if matches!(self.status, DownloadStatus::Completed) { 100.0 } else { 99.0 };
+                ((self.downloaded_bytes as f64) / (total as f64) * 100.0).clamp(0.0, cap)
             }
-            Some(0) => 100.0,
             _ => 0.0,
         }
     }
@@ -207,15 +262,15 @@ impl Downloader {
         let headers = self.build_headers();
 
         // Send initial Probing status
-        let _ = progress_tx.send(DownloadProgress {
-            status: DownloadStatus::Probing,
-            total_bytes: None,
-            downloaded_bytes: 0,
-            speed_bps: 0.0,
-            eta_seconds: None,
-            segments: Vec::new(),
-            file_path: PathBuf::new(),
-        }).await;
+        let _ = progress_tx.send(DownloadProgress::new_single(
+            DownloadStatus::Probing,
+            None,
+            0,
+            0.0,
+            None,
+            Vec::new(),
+            PathBuf::new(),
+        )).await;
 
         let info = probe_url(&self.client, &url, &headers).await?;
         debug!("Probe result received (size={:?}, ranges={})", info.content_length, info.accepts_ranges);
@@ -277,15 +332,15 @@ impl Downloader {
         }
 
         // Send Allocating progress
-        let _ = progress_tx.send(DownloadProgress {
-            status: DownloadStatus::Allocating,
-            total_bytes: state.total_size,
-            downloaded_bytes: state.downloaded_bytes(),
-            speed_bps: 0.0,
-            eta_seconds: None,
-            segments: state.segments.clone(),
-            file_path: target_path.clone(),
-        }).await;
+        let _ = progress_tx.send(DownloadProgress::new_single(
+            DownloadStatus::Allocating,
+            state.total_size,
+            state.downloaded_bytes(),
+            0.0,
+            None,
+            state.segments.clone(),
+            target_path.clone(),
+        )).await;
 
         // Multi-segment or Single-stream
         if state.accepts_ranges && state.total_size.is_some() && state.segments.len() > 1 {
@@ -297,29 +352,29 @@ impl Downloader {
         // Check if cancelled/paused
         if self.cancel_token.is_cancelled() {
             info!("Download paused/cancelled by user.");
-            let _ = progress_tx.send(DownloadProgress {
-                status: DownloadStatus::Paused,
-                total_bytes: state.total_size,
-                downloaded_bytes: state.downloaded_bytes(),
-                speed_bps: 0.0,
-                eta_seconds: None,
-                segments: state.segments.clone(),
-                file_path: target_path.clone(),
-            }).await;
+            let _ = progress_tx.send(DownloadProgress::new_single(
+                DownloadStatus::Paused,
+                state.total_size,
+                state.downloaded_bytes(),
+                0.0,
+                None,
+                state.segments.clone(),
+                target_path.clone(),
+            )).await;
             return Err(DownloadError::Cancelled);
         }
 
         // Finalize: Verify checksum if provided
         if let Some(ref expected) = self.options.expected_sha256 {
-            let _ = progress_tx.send(DownloadProgress {
-                status: DownloadStatus::Verifying,
-                total_bytes: state.total_size,
-                downloaded_bytes: state.downloaded_bytes(),
-                speed_bps: 0.0,
-                eta_seconds: None,
-                segments: state.segments.clone(),
-                file_path: target_path.clone(),
-            }).await;
+            let _ = progress_tx.send(DownloadProgress::new_single(
+                DownloadStatus::Verifying,
+                state.total_size,
+                state.downloaded_bytes(),
+                0.0,
+                None,
+                state.segments.clone(),
+                target_path.clone(),
+            )).await;
 
             verify_sha256(&part_path, expected).await?;
             info!("Checksum SHA-256 verified successfully!");
@@ -335,15 +390,15 @@ impl Downloader {
         info!("Download completed successfully: {:?}", target_path);
 
         let final_bytes = state.total_size.unwrap_or_else(|| state.downloaded_bytes());
-        let _ = progress_tx.send(DownloadProgress {
-            status: DownloadStatus::Completed,
-            total_bytes: Some(final_bytes),
-            downloaded_bytes: final_bytes,
-            speed_bps: 0.0,
-            eta_seconds: Some(0),
-            segments: state.segments.clone(),
-            file_path: target_path.clone(),
-        }).await;
+        let _ = progress_tx.send(DownloadProgress::new_single(
+            DownloadStatus::Completed,
+            Some(final_bytes),
+            final_bytes,
+            0.0,
+            Some(0),
+            state.segments.clone(),
+            target_path.clone(),
+        )).await;
 
         Ok(target_path)
     }
@@ -460,6 +515,8 @@ impl Downloader {
         let mut tracker = SpeedTracker::default();
         let target_path = state.target_path.clone();
 
+        let mut last_advance_at = std::time::Instant::now();
+        let mut last_seen_downloaded: u64 = state.downloaded_bytes();
         loop {
             tokio::select! {
                 _ = self.cancel_token.cancelled() => {
@@ -468,21 +525,27 @@ impl Downloader {
                 msg = bytes_rx.recv() => {
                     let segs = shared_segments.lock().await.clone();
                     let downloaded: u64 = segs.iter().map(|s| s.downloaded).sum();
+                    if downloaded > last_seen_downloaded {
+                        last_seen_downloaded = downloaded;
+                        last_advance_at = std::time::Instant::now();
+                    }
                     tracker.record(downloaded);
 
                     let speed = tracker.speed_bps();
                     let remaining = total_size.saturating_sub(downloaded);
                     let eta = tracker.eta_seconds(remaining);
 
-                    let _ = progress_tx.send(DownloadProgress {
-                        status: DownloadStatus::Downloading,
-                        total_bytes: Some(total_size),
-                        downloaded_bytes: downloaded,
-                        speed_bps: speed,
-                        eta_seconds: eta,
-                        segments: segs,
-                        file_path: target_path.clone(),
-                    }).await;
+                    let mut prog = DownloadProgress::new_single(
+                        DownloadStatus::Downloading,
+                        Some(total_size),
+                        downloaded,
+                        speed,
+                        eta,
+                        segs,
+                        target_path.clone(),
+                    );
+                    prog.stalled = last_advance_at.elapsed() >= Duration::from_secs(10);
+                    let _ = progress_tx.send(prog).await;
 
                     if msg.is_none() {
                         // All workers finished
@@ -493,24 +556,31 @@ impl Downloader {
                     // Periodic save and UI refresh
                     let segs = shared_segments.lock().await.clone();
                     let downloaded: u64 = segs.iter().map(|s| s.downloaded).sum();
+                    if downloaded > last_seen_downloaded {
+                        last_seen_downloaded = downloaded;
+                        last_advance_at = std::time::Instant::now();
+                    }
                     tracker.record(downloaded);
 
-                    let speed = tracker.speed_bps();
+                    let stalled = last_advance_at.elapsed() >= Duration::from_secs(10);
+                    let speed = if stalled { 0.0 } else { tracker.speed_bps() };
                     let remaining = total_size.saturating_sub(downloaded);
-                    let eta = tracker.eta_seconds(remaining);
+                    let eta = if stalled { None } else { tracker.eta_seconds(remaining) };
 
                     state.segments = segs.clone();
                     let _ = state.save_atomic().await;
 
-                    let _ = progress_tx.send(DownloadProgress {
-                        status: DownloadStatus::Downloading,
-                        total_bytes: Some(total_size),
-                        downloaded_bytes: downloaded,
-                        speed_bps: speed,
-                        eta_seconds: eta,
-                        segments: segs,
-                        file_path: target_path.clone(),
-                    }).await;
+                    let mut prog = DownloadProgress::new_single(
+                        DownloadStatus::Downloading,
+                        Some(total_size),
+                        downloaded,
+                        speed,
+                        eta,
+                        segs,
+                        target_path.clone(),
+                    );
+                    prog.stalled = stalled;
+                    let _ = progress_tx.send(prog).await;
 
                     if downloaded >= total_size {
                         break;
@@ -786,15 +856,15 @@ impl Downloader {
             if last_notify.elapsed() >= Duration::from_millis(50) {
                 let speed = tracker.speed_bps();
                 let eta = total_size.and_then(|t| tracker.eta_seconds(t.saturating_sub(downloaded)));
-                let _ = progress_tx.send(DownloadProgress {
-                    status: DownloadStatus::Downloading,
-                    total_bytes: total_size,
-                    downloaded_bytes: downloaded,
-                    speed_bps: speed,
-                    eta_seconds: eta,
-                    segments: state.segments.clone(),
-                    file_path: state.target_path.clone(),
-                }).await;
+                let _ = progress_tx.send(DownloadProgress::new_single(
+                    DownloadStatus::Downloading,
+                    total_size,
+                    downloaded,
+                    speed,
+                    eta,
+                    state.segments.clone(),
+                    state.target_path.clone(),
+                )).await;
                 last_notify = std::time::Instant::now();
             }
         }
@@ -840,13 +910,16 @@ impl Downloader {
                         .unwrap_or_default();
                     let lower = file_name.to_ascii_lowercase();
 
-                    // If user or extension passed generic "download", replace with probe's suggested filename
+                    // If caller passed a generic placeholder, use the probe's suggested filename.
+                    // Preserve explicit caller-chosen output filenames (e.g. CLI -o or user-edited Save As).
                     if lower == "download" || lower == "download.bin" || lower.is_empty() {
                         file_path.set_file_name(&info.suggested_filename);
                     } else if !file_name.contains('.') {
-                        // If file has no extension at all, append extension inferred from MIME
-                        let ext = crate::probe::mime_to_extension(info.mime_type.as_deref());
-                        if ext != "bin" {
+                        if info.suggested_filename.contains('.') && !info.suggested_filename.starts_with("download.") {
+                            file_path.set_file_name(&info.suggested_filename);
+                        } else {
+                            // If file has no extension at all, append extension inferred from MIME
+                            let ext = crate::probe::mime_to_extension(info.mime_type.as_deref());
                             file_path.set_file_name(format!("{}.{}", file_name, ext));
                         }
                     }

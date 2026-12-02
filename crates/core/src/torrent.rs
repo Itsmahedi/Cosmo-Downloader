@@ -232,15 +232,15 @@ pub async fn download_torrent(
 
     // Initial progress report (initializing / metadata fetch)
     let _ = progress_tx
-        .send(DownloadProgress {
-            status: DownloadStatus::Downloading,
-            total_bytes: initial_total_bytes,
-            downloaded_bytes: 0,
-            speed_bps: 0.0,
-            eta_seconds: None,
-            segments: Vec::new(),
-            file_path: target_path.to_path_buf(),
-        })
+        .send(DownloadProgress::new_single(
+            DownloadStatus::Downloading,
+            initial_total_bytes,
+            0,
+            0.0,
+            None,
+            Vec::new(),
+            target_path.to_path_buf(),
+        ))
         .await;
 
     let mut is_first_poll = true;
@@ -293,30 +293,30 @@ pub async fn download_torrent(
                 downloaded_bytes
             );
             let _ = progress_tx
-                .send(DownloadProgress {
-                    status: DownloadStatus::Completed,
-                    total_bytes: Some(downloaded_bytes),
+                .send(DownloadProgress::new_single(
+                    DownloadStatus::Completed,
+                    Some(downloaded_bytes),
                     downloaded_bytes,
-                    speed_bps: 0.0,
-                    eta_seconds: Some(0),
-                    segments: Vec::new(),
-                    file_path: target_path.to_path_buf(),
-                })
+                    0.0,
+                    Some(0),
+                    Vec::new(),
+                    target_path.to_path_buf(),
+                ))
                 .await;
             return Ok(());
         }
 
         // Send periodic update
         let _ = progress_tx
-            .send(DownloadProgress {
-                status: DownloadStatus::Downloading,
+            .send(DownloadProgress::new_single(
+                DownloadStatus::Downloading,
                 total_bytes,
                 downloaded_bytes,
                 speed_bps,
                 eta_seconds,
-                segments: Vec::new(),
-                file_path: target_path.to_path_buf(),
-            })
+                Vec::new(),
+                target_path.to_path_buf(),
+            ))
             .await;
 
         let sleep_duration = if is_first_poll {

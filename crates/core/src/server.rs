@@ -14,6 +14,8 @@ use crate::queue::QueueManager;
 pub struct ExtensionDownloadRequest {
     pub url: String,
     pub filename: Option<String>,
+    #[serde(default, alias = "page_title", alias = "pageTitle")]
+    pub title: Option<String>,
     pub cookies: Option<String>,
     #[serde(alias = "referrer")]
     pub referer: Option<String>,
