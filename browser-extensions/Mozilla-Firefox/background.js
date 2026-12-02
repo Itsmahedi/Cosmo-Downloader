@@ -614,11 +614,19 @@ function isMediaStreamRequest(url, headers) {
   if (!url || typeof url !== "string") return null;
   const lowerUrl = url.toLowerCase();
 
-  // Exclude internal / bridge / telemetry / ad / manifest URLs
+  // Exclude internal / bridge / telemetry / ad / manifest / social-CDN DASH segment URLs
   if (lowerUrl.includes("127.0.0.1:42424") || lowerUrl.includes("localhost:42424")) return null;
   if (lowerUrl.includes("google-analytics.com") || lowerUrl.includes("doubleclick.net")) return null;
   if (lowerUrl.includes(".webmanifest") || lowerUrl.includes("manifest.json") || lowerUrl.includes("/manifest")) return null;
-  if (lowerUrl.includes("youtube.com") || lowerUrl.includes("youtu.be") || lowerUrl.includes("googlevideo.com")) return null;
+  if (
+    lowerUrl.includes("youtube.com") ||
+    lowerUrl.includes("youtu.be") ||
+    lowerUrl.includes("googlevideo.com") ||
+    lowerUrl.includes("fbcdn.net") ||
+    lowerUrl.includes("cdninstagram.com") ||
+    lowerUrl.includes("tiktokcdn.com") ||
+    lowerUrl.includes("tiktokv.com")
+  ) return null;
 
   let contentType = "";
   let contentLength = 0;

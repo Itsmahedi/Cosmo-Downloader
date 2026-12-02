@@ -130,17 +130,35 @@ let formatFetchTimeout = null;
 
 let detectedMediaStreams = [];
 
+const STREAMING_SITE_DOMAINS = [
+  "youtube.com", "youtu.be",
+  "facebook.com", "fb.watch", "fb.com",
+  "instagram.com", "threads.net", "threads.com",
+  "tiktok.com",
+  "twitter.com", "x.com",
+  "vimeo.com",
+  "dailymotion.com", "dai.ly",
+  "reddit.com", "v.redd.it",
+  "twitch.tv",
+  "bilibili.com", "b23.tv",
+  "pinterest.com", "pin.it",
+  "linkedin.com",
+  "snapchat.com",
+  "rumble.com",
+  "kick.com",
+  "soundcloud.com",
+  "vk.com", "vkvideo.ru",
+  "ok.ru",
+  "streamable.com",
+  "loom.com",
+  "ted.com"
+];
+
 function isKnownStreamingSite(urlStr = (typeof window !== "undefined" ? window.location.href : "")) {
   try {
     const u = new URL(urlStr);
     const host = u.hostname.toLowerCase();
-    return host.includes("youtube.com") || host.includes("youtu.be") ||
-           host.includes("facebook.com") || host.includes("fb.watch") ||
-           host.includes("fb.com") || host.includes("instagram.com") ||
-           host.includes("tiktok.com") || host.includes("twitter.com") ||
-           host.includes("x.com") || host.includes("vimeo.com") ||
-           host.includes("dailymotion.com") || host.includes("reddit.com") ||
-           host.includes("twitch.tv") || host.includes("bilibili.com");
+    return STREAMING_SITE_DOMAINS.some((d) => host === d || host.endsWith("." + d));
   } catch (_) {
     return false;
   }
@@ -985,17 +1003,24 @@ function triggerDownload(videoEl, format, qualityOption = null) {
   const isYouTube = pageUrl.includes("youtube.com") || pageUrl.includes("youtu.be");
   const isStreaming = isKnownStreamingSite(pageUrl);
 
+  const hasExtractedFormats = !!(currentFormats && Array.isArray(currentFormats.qualities) && currentFormats.qualities.length > 0);
+
   let urlToSend = "";
-  if (isYouTube) {
+  if (isYouTube || isStreaming) {
+    // Known social media & streaming platforms must always use the page URL so yt-dlp
+    // downloads and muxes video+audio properly instead of grabbing a raw DASH/CDN segment.
     urlToSend = pageUrl;
   } else if (qualityOption?._streamUrl) {
     urlToSend = qualityOption._streamUrl;
-  } else if (detectedMediaStreams.length > 0 && (!videoUrl || videoUrl.startsWith("blob:"))) {
-    urlToSend = detectedMediaStreams[0].url;
-  } else if (isStreaming || !videoUrl || videoUrl.startsWith("blob:")) {
+  } else if (hasExtractedFormats) {
+    // On any other site where yt-dlp extracted formats, send pageUrl to match the selected quality/size.
     urlToSend = pageUrl;
-  } else {
+  } else if (videoUrl && !videoUrl.startsWith("blob:") && /^https?:\/\//i.test(videoUrl)) {
     urlToSend = videoUrl;
+  } else if (detectedMediaStreams.length > 0) {
+    urlToSend = detectedMediaStreams[0].url;
+  } else {
+    urlToSend = pageUrl;
   }
 
   const now = Date.now();

@@ -13,6 +13,42 @@ use crate::downloader::{DownloadProgress, DownloadStatus, StreamPhase};
 use crate::error::{DownloadError, Result};
 use crate::probe::redact_url_for_log;
 
+/// Known social media and video streaming domains handled via yt-dlp.
+const STREAMING_SITE_DOMAINS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "facebook.com",
+    "fb.watch",
+    "fb.com",
+    "instagram.com",
+    "threads.net",
+    "threads.com",
+    "tiktok.com",
+    "twitter.com",
+    "x.com",
+    "vimeo.com",
+    "reddit.com",
+    "v.redd.it",
+    "dailymotion.com",
+    "dai.ly",
+    "twitch.tv",
+    "bilibili.com",
+    "b23.tv",
+    "pinterest.com",
+    "pin.it",
+    "linkedin.com",
+    "snapchat.com",
+    "rumble.com",
+    "kick.com",
+    "soundcloud.com",
+    "vk.com",
+    "vkvideo.ru",
+    "ok.ru",
+    "streamable.com",
+    "loom.com",
+    "ted.com",
+];
+
 /// Detect whether a URL is from a known video streaming platform (YouTube, Facebook, Vimeo, TikTok, etc.)
 /// or points to a streaming manifest / segment (.m3u8, .mpd, blob).
 pub fn is_streaming_site(url: &str) -> bool {
@@ -20,21 +56,18 @@ pub fn is_streaming_site(url: &str) -> bool {
     if lower.contains("manifest.webmanifest") {
         return false;
     }
-    lower.contains("youtube.com/")
-        || lower.contains("youtu.be/")
-        || lower.contains("facebook.com/")
-        || lower.contains("fb.watch/")
-        || lower.contains("fb.com/")
-        || lower.contains("instagram.com/")
-        || lower.contains("tiktok.com/")
-        || lower.contains("twitter.com/")
-        || lower.contains("x.com/")
-        || lower.contains("vimeo.com/")
-        || lower.contains("reddit.com/")
-        || lower.contains("dailymotion.com/")
-        || lower.contains("twitch.tv/")
-        || lower.contains("bilibili.com/")
-        || lower.contains(".m3u8")
+    if let Ok(parsed) = url::Url::parse(url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let host_low = host.to_ascii_lowercase();
+            if STREAMING_SITE_DOMAINS
+                .iter()
+                .any(|d| host_low == *d || host_low.ends_with(&format!(".{}", d)))
+            {
+                return true;
+            }
+        }
+    }
+    lower.contains(".m3u8")
         || lower.contains(".mpd")
         || lower.contains("/manifest")
         || lower.contains("/hls/")
@@ -2594,10 +2627,17 @@ mod tests {
         assert!(is_streaming_site("https://www.tiktok.com/@user/video/123"));
         assert!(is_streaming_site("https://www.facebook.com/reel/123456789"));
         assert!(is_streaming_site("https://fb.watch/abcd1234/"));
+        assert!(is_streaming_site("https://www.instagram.com/reel/abc123/"));
+        assert!(is_streaming_site("https://x.com/user/status/123456"));
+        assert!(is_streaming_site("https://www.threads.net/@user/post/123"));
+        assert!(is_streaming_site("https://rumble.com/v12345-test.html"));
+        assert!(is_streaming_site("https://kick.com/channel"));
+        assert!(is_streaming_site("https://streamable.com/abcdef"));
         assert!(is_streaming_site("https://example.com/live/playlist.m3u8"));
         assert!(is_streaming_site("https://stream.local.net/video/dash.mpd"));
         assert!(!is_streaming_site("https://example.com/files/archive.zip"));
         assert!(!is_streaming_site("https://filecr.com/file-download/?id=123"));
+        assert!(!is_streaming_site("https://www.dropbox.com/s/abc/file.mp4"));
     }
 
     #[test]
