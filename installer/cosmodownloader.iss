@@ -2,8 +2,8 @@
 ; Cosmo Downloader Windows Setup
 
 #define MyAppName "Cosmo Downloader"
-#define MyAppVersion "1.2.8"
-#define MyAppShortVer "v1.2.8"
+#define MyAppVersion "1.2.9"
+#define MyAppShortVer "v1.2.9"
 #define MyAppPublisher "Mahedi"
 #define MyAppExeName "CosmoDownloader.exe"
 #define MyCliExeName "cosmodownloader-cli.exe"
@@ -15,9 +15,9 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppShortVer}
 UninstallDisplayName={#MyAppName}
-UninstallDisplayIcon={app}\icon.ico
+UninstallDisplayIcon={app}\resources\icon.ico
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.2.8.0
+VersionInfoVersion=1.2.9.0
 VersionInfoTextVersion={#MyAppVersion}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
@@ -59,24 +59,24 @@ Name: "registerbrowsers"; Description: "Register browser extension bridge (Chrom
 
 [Files]
 Source: "{#BinDir}\CosmoDownloader.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BinDir}\cosmodownloader-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BinDir}\cosmodownloader-host.exe"; DestDir: "{app}"; DestName: "cosmodownloader-host.tmp"; Flags: ignoreversion
-Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\yt-dlp.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\cosmodownloader-cli.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "{#BinDir}\cosmodownloader-host.exe"; DestDir: "{app}\bin"; DestName: "cosmodownloader-host.tmp"; Flags: ignoreversion
+Source: "icon.ico"; DestDir: "{app}\resources"; Flags: ignoreversion
+Source: "..\yt-dlp.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 
 ; Native Messaging Manifests
-Source: "..\browser-extensions\Chrome-Edge-Brave-Opera\com.cosmodownloader.downloader.chrome.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\browser-extensions\Chrome-Edge-Brave-Opera\com.cosmodownloader.downloader.edge.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\browser-extensions\Chrome-Edge-Brave-Opera\com.cosmodownloader.downloader.firefox.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\browser-extensions\Chrome-Edge-Brave-Opera\com.cosmodownloader.downloader.chrome.json"; DestDir: "{app}\extensions\manifests"; Flags: ignoreversion
+Source: "..\browser-extensions\Chrome-Edge-Brave-Opera\com.cosmodownloader.downloader.edge.json"; DestDir: "{app}\extensions\manifests"; Flags: ignoreversion
+Source: "..\browser-extensions\Chrome-Edge-Brave-Opera\com.cosmodownloader.downloader.firefox.json"; DestDir: "{app}\extensions\manifests"; Flags: ignoreversion
 
 ; Extension folders
-Source: "..\browser-extensions\Chrome-Edge-Brave-Opera\*"; DestDir: "{app}\Browser-Extensions\Chrome-Edge-Brave-Opera"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\browser-extensions\Mozilla-Firefox\*"; DestDir: "{app}\Browser-Extensions\Mozilla-Firefox"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\browser-extensions\Chrome-Edge-Brave-Opera\*"; DestDir: "{app}\extensions\Chrome-Edge-Brave-Opera"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\browser-extensions\Mozilla-Firefox\*"; DestDir: "{app}\extensions\Mozilla-Firefox"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
-Name: "{group}\Cosmo Downloader CLI"; Filename: "{app}\{#MyCliExeName}"; IconFilename: "{app}\{#MyAppExeName}"
+Name: "{group}\Cosmo Downloader CLI"; Filename: "{app}\bin\{#MyCliExeName}"; IconFilename: "{app}\{#MyAppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
@@ -86,12 +86,12 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Cosmo Downloader"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Tasks: startupicon; Flags: uninsdeletevalue
 
 ; Browser Native Messaging Hosts
-Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\com.cosmodownloader.downloader.chrome.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\com.cosmodownloader.downloader.chrome.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\com.cosmodownloader.downloader.chrome.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Opera Software\Opera Stable\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\com.cosmodownloader.downloader.chrome.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\com.cosmodownloader.downloader.edge.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\com.cosmodownloader.downloader.firefox.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\extensions\manifests\com.cosmodownloader.downloader.chrome.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\extensions\manifests\com.cosmodownloader.downloader.chrome.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\extensions\manifests\com.cosmodownloader.downloader.chrome.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Opera Software\Opera Stable\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\extensions\manifests\com.cosmodownloader.downloader.chrome.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\extensions\manifests\com.cosmodownloader.downloader.edge.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.cosmodownloader.downloader"; ValueType: string; ValueData: "{app}\extensions\manifests\com.cosmodownloader.downloader.firefox.json"; Tasks: registerbrowsers; Flags: uninsdeletekey
 
 ; File Association (.torrent)
 Root: HKCU; Subkey: "Software\Classes\.torrent"; ValueType: string; ValueName: ""; ValueData: "CosmoDownloader.Torrent"; Flags: uninsdeletevalue
@@ -110,7 +110,7 @@ Root: HKCU; Subkey: "Software\Classes\magnet\shell\open\command"; ValueType: str
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{app}\{#MyHostExeName}"; Parameters: "--unregister"; Flags: runhidden
+Filename: "{app}\bin\{#MyHostExeName}"; Parameters: "--unregister"; Flags: runhidden
 
 [Code]
 var
@@ -352,8 +352,8 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
-    TempHost := ExpandConstant('{app}\cosmodownloader-host.tmp');
-    FinalHost := ExpandConstant('{app}\cosmodownloader-host.exe');
+    TempHost := ExpandConstant('{app}\bin\cosmodownloader-host.tmp');
+    FinalHost := ExpandConstant('{app}\bin\cosmodownloader-host.exe');
     if FileExists(TempHost) then
     begin
       FileCopy(TempHost, FinalHost, False);
